@@ -386,8 +386,7 @@ nav[class*="guilds_"] {{
   background: {sidebar_grad} !important;
 }}
 
-/* Keep Discord Settings, overlay layers, user profile bar, profile popouts, modals & menus 100% opaque */
-[class*="layer_"]:not([class*="baseLayer_"]),
+/* Keep Discord Settings, user profile bar, profile popouts, modals & menus 100% opaque (never paint tooltip layers!) */
 [class*="standardSidebarView_"],
 [class*="sidebarRegion_"],
 [class*="contentRegion_"],
@@ -411,7 +410,6 @@ section[class*="panels_"],
   --bg-overlay-1: {bs} !important;
   --bg-overlay-2: {bs} !important;
 }}
-[class*="layer_"]:not([class*="baseLayer_"]),
 [class*="standardSidebarView_"],
 [class*="contentRegion_"],
 [class*="contentRegionScroller_"] {{
@@ -421,13 +419,13 @@ section[class*="panels_"],
 [class*="sidebarRegionScroller_"] {{
   background-color: {bs} !important;
 }}
-[role="dialog"] [class*="root_"],
-[role="dialog"][class*="root_"],
-[role="dialog"] [class*="content_"],
-[role="dialog"] [class*="scroller_"] {{
+[role="dialog"]:not([class*="popout"]) [class*="root_"],
+[role="dialog"]:not([class*="popout"])[class*="root_"],
+[role="dialog"]:not([class*="popout"]) [class*="content_"],
+[role="dialog"]:not([class*="popout"]) [class*="scroller_"] {{
   background-color: {bp} !important;
 }}
-[role="dialog"] [class*="sidebar_"] {{
+[role="dialog"]:not([class*="popout"]) [class*="sidebar_"] {{
   background: {bs} !important;
 }}
 section[class*="panels_"] {{
