@@ -1,0 +1,337 @@
+/* === Rustcord Feature Styles === */
+
+/* ReadAllNotifications button in guild list */
+.rc-readall-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 6px 6px 4px;
+  width: 100%;
+  box-sizing: border-box;
+}
+.rc-readall-btn {
+  width: 48px;
+  height: 22px;
+  border-radius: 8px;
+  border: 1px solid rgba(249, 115, 22, 0.45);
+  background: rgba(24, 16, 14, 0.85);
+  color: #fdba74;
+  font: 700 10.5px/1 "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+  padding: 0;
+}
+.rc-readall-btn:hover {
+  background: #ea580c;
+  border-color: #fb923c;
+  color: #ffffff;
+}
+.rc-readall-wrap.rc-loading .rc-readall-btn {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* PinDMs */
+.rc-pinned-dms {
+  padding: 6px 8px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(249, 115, 22, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rc-pinned-header {
+  font: 700 10.5px/1.3 "Segoe UI", system-ui, sans-serif;
+  letter-spacing: 0.4px;
+  color: #fdba74;
+  padding: 2px 6px 4px;
+  user-select: none;
+}
+.rc-pinned-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: #d6c8c1;
+  font: 500 13.5px/1.2 "Segoe UI", system-ui, sans-serif;
+  transition: background 0.1s, color 0.1s;
+  position: relative;
+}
+.rc-pinned-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+.rc-pinned-item.active {
+  background: rgba(234, 88, 12, 0.24);
+  color: #ffffff;
+}
+.rc-pinned-ava {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.rc-pinned-ava-ph {
+  background: #ea580c;
+  color: #fff;
+  font-weight: 700;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.rc-pinned-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rc-pinned-badge {
+  background: #ef4444;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 800;
+  border-radius: 99px;
+  padding: 1px 5px;
+  flex-shrink: 0;
+}
+.rc-pinned-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f97316;
+  flex-shrink: 0;
+}
+.rc-pinned-unpin {
+  border: none;
+  background: transparent;
+  color: #9e8c84;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  opacity: 0;
+  transition: opacity 0.1s, color 0.1s;
+}
+.rc-pinned-item:hover .rc-pinned-unpin { opacity: 1; }
+.rc-pinned-unpin:hover { color: #fca5a5; background: rgba(239, 68, 68, 0.18); }
+
+.rc-dm-pin-btn {
+  position: fixed;
+  z-index: 2147483640;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(16, 12, 11, 0.92);
+  color: #b5bac1;
+  font-size: 11px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.rc-dm-pin-btn:hover, .rc-dm-pin-btn.pinned {
+  border-color: #f97316;
+  background: rgba(234, 88, 12, 0.28);
+  color: #fff;
+}
+
+/* RelationshipNotifier titlebar badge & dropdown */
+#rc-tb-rellog {
+  position: relative;
+}
+#rc-tb-rellog .rc-tb-dot {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 99px;
+  background: #ef4444;
+  color: #fff;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 13px;
+  text-align: center;
+  pointer-events: none;
+}
+.rc-rel-popup {
+  position: fixed;
+  top: 32px;
+  right: 112px;
+  width: 340px;
+  max-height: 360px;
+  z-index: 2147483645;
+  background: #120d0c;
+  border: 1px solid rgba(234, 88, 12, 0.5);
+  border-radius: 10px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.72);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  color: #f5ede9;
+}
+.rc-rel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  background: #0a0707;
+  border-bottom: 1px solid #2c211f;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.rc-rel-clear {
+  border: 1px solid #3a2a26;
+  background: #1a1312;
+  color: #fdba74;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 5px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.rc-rel-clear:hover { background: #ea580c; color: #fff; border-color: #f97316; }
+.rc-rel-list {
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rc-rel-empty {
+  padding: 14px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: #9e8c84;
+  line-height: 1.4;
+}
+.rc-rel-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.rc-rel-ic { flex-shrink: 0; }
+.rc-rel-txt { flex: 1; word-break: break-word; }
+.rc-rel-tm { font-size: 10.5px; color: #9e8c84; flex-shrink: 0; }
+
+/* Profile Quick Actions & HD Lightbox */
+.rc-profile-actions {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  z-index: 1000;
+  pointer-events: auto;
+}
+.rc-pa-btn {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(249, 115, 22, 0.55);
+  background: rgba(12, 8, 8, 0.88);
+  color: #fdba74;
+  font: 700 11px/1.2 "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.rc-pa-btn:hover {
+  background: #ea580c;
+  border-color: #fb923c;
+  color: #fff;
+}
+
+.rc-hd-backdrop {
+  position: fixed;
+  top: 28px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2147483646;
+  background: rgba(4, 3, 3, 0.82);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+.rc-hd-box {
+  background: #120d0c;
+  border: 1px solid rgba(234, 88, 12, 0.52);
+  border-radius: 12px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.85);
+  max-width: min(86vw, 760px);
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  color: #f5ede9;
+}
+.rc-hd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 14px;
+  background: #0a0707;
+  border-bottom: 1px solid #2c211f;
+  font-size: 13px;
+  font-weight: 700;
+}
+.rc-hd-close {
+  border: none;
+  background: transparent;
+  color: #b5bac1;
+  cursor: pointer;
+  font-size: 14px;
+  padding: 2px 6px;
+}
+.rc-hd-close:hover { color: #fff; }
+.rc-hd-img {
+  max-width: 100%;
+  max-height: calc(82vh - 96px);
+  object-fit: contain;
+  background: #080606;
+  display: block;
+}
+.rc-hd-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  background: #0a0707;
+  border-top: 1px solid #2c211f;
+}
+.rc-hd-btn {
+  padding: 6px 12px;
+  border-radius: 7px;
+  border: 1px solid #3c2a26;
+  background: #1b1413;
+  color: #f5ede9;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.rc-hd-btn:hover { background: #291e1c; }
+.rc-hd-btn.primary {
+  background: linear-gradient(135deg, #ce422b, #f97316);
+  border-color: #f97316;
+  color: #fff;
+}
+.rc-hd-btn.primary:hover { filter: brightness(1.08); }

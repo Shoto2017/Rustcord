@@ -1,0 +1,488 @@
+<div class="app" id="rc-modal" tabindex="-1">
+  <header class="win-titlebar">
+    <div class="win-tb-drag">
+      <svg width="14" height="14" viewBox="0 0 100 100" fill="none">
+        <polygon points="50,11 84,70 16,70" stroke="#f97316" stroke-width="8" stroke-linejoin="round"/>
+        <polygon points="50,89 84,30 16,30" stroke="#fdba74" stroke-width="8" stroke-linejoin="round"/>
+      </svg>
+      <span>RUSTCORD — ПАНЕЛЬ УПРАВЛЕНИЯ</span>
+      <span class="win-tb-hint">Встроена в основное окно (0 доп. WebView2)</span>
+    </div>
+    <div class="win-tb-controls">
+      <button class="win-tb-btn close" id="win-close" title="Закрыть (Esc / F10)">✕</button>
+    </div>
+  </header>
+
+  <aside class="sidebar">
+    <div class="brand">
+      <svg class="brand-logo" viewBox="0 0 100 100" fill="none">
+        <defs>
+          <linearGradient id="gearGrad" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#ea580c"/>
+            <stop offset="55%" stop-color="#ce422b"/>
+            <stop offset="100%" stop-color="#7c2d12"/>
+          </linearGradient>
+          <linearGradient id="starGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#fed7aa"/>
+            <stop offset="50%" stop-color="#f97316"/>
+            <stop offset="100%" stop-color="#ce422b"/>
+          </linearGradient>
+        </defs>
+        <circle cx="50" cy="50" r="42" fill="#120c0b" stroke="url(#gearGrad)" stroke-width="7" stroke-dasharray="11 5.5"/>
+        <circle cx="50" cy="50" r="36" fill="#120c0b" stroke="#9a3412" stroke-width="2.5"/>
+        <polygon points="50,17 79,67 21,67" stroke="url(#starGrad)" stroke-width="5.8" stroke-linejoin="round"/>
+        <polygon points="50,83 79,33 21,33" stroke="url(#starGrad)" stroke-width="5.8" stroke-linejoin="round"/>
+        <circle cx="50" cy="50" r="3.5" fill="#fdba74"/>
+      </svg>
+      <div>
+        <div class="brand-title">RUSTCORD</div>
+        <div class="brand-sub">Extreme Low-RAM Core</div>
+      </div>
+    </div>
+
+    <button class="nav-btn active" data-tab="ram">⚡ ОЗУ и Турбо</button>
+    <button class="nav-btn" data-tab="system">🚀 Ветка и система</button>
+    <button class="nav-btn" data-tab="proxy">🌐 Прокси (SOCKS5/HTTP)</button>
+    <button class="nav-btn" data-tab="themes">🎨 Темы и CSS</button>
+    <button class="nav-btn" data-tab="cache">🧹 Кэш и флаги</button>
+
+    <div class="sidebar-hotkeys">
+      <div class="hk-row"><span>Открыть / закрыть</span><span><span class="kbd">F10</span></span></div>
+      <div class="hk-row"><span>Закрыть меню</span><span><span class="kbd">Esc</span></span></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- TAB 1: RAM -->
+    <section class="tab active" id="tab-ram">
+      <div>
+        <h2>Экстремальная экономия ОЗУ</h2>
+        <div class="subtitle">Живой контроль памяти Rustcord + WebView2, EcoQoS для игр и очистка DOM/медиа</div>
+      </div>
+
+      <div class="card card-hot">
+        <div class="card-title">
+          <span>Живая телеметрия памяти</span>
+          <div class="btn-row">
+            <button class="btn btn-game" id="btn-game-mode">🎮 Игровой режим</button>
+            <button class="btn btn-primary" id="btn-trim-ram">🔥 Турбо-очистка ОЗУ</button>
+          </div>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-box">
+            <div class="stat-label">Физическая ОЗУ</div>
+            <div class="stat-value accent" id="stat-total-mb">—</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Приватная память</div>
+            <div class="stat-value gold" id="stat-priv-mb">—</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Хост Rustcord</div>
+            <div class="stat-value green" id="stat-host-mb">—</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Процессы</div>
+            <div class="stat-value" id="stat-procs">—</div>
+          </div>
+        </div>
+
+        <div class="spark-wrap">
+          <div class="spark-head">
+            <span>График потребления ОЗУ (обновляется каждые 2 сек)</span>
+            <span id="spark-minmax">—</span>
+          </div>
+          <svg id="ram-spark" viewBox="0 0 500 54" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="sparkFill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#f97316" stop-opacity="0.45"/>
+                <stop offset="100%" stop-color="#ce422b" stop-opacity="0.02"/>
+              </linearGradient>
+            </defs>
+            <path id="spark-area" d="" fill="url(#sparkFill)"/>
+            <polyline id="spark-line" points="" fill="none" stroke="#f97316" stroke-width="2" stroke-linejoin="round"/>
+          </svg>
+        </div>
+
+        <div class="proc-list" id="proc-list"></div>
+        <div class="row-desc" id="trim-result">Турбо-очистка сбрасывает DOM/видео-буферы, включает LowMemory в WebView2 и очищает Working Set всех процессов.</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Пресет экономии ОЗУ (применяется после перезапуска)</div>
+        <div class="grid-4" id="ram-presets">
+          <div class="choice-card" data-ram="extreme">
+            <div class="choice-head"><span class="dot" style="background:#ef4444"></span>Extreme Fast + Low RAM <span class="tag">FAST</span></div>
+            <div class="choice-desc">1 рендер, V8 ≤ 384 МБ, быстрый дисковый и shader-кэш (120 МБ), отключены WebGL, BFCache, SpareRenderer и телеметрия</div>
+          </div>
+          <div class="choice-card" data-ram="ultra_low">
+            <div class="choice-head"><span class="dot" style="background:#22c55e"></span>Ultra Low RAM</div>
+            <div class="choice-desc">1 рендер, V8 ≤ 512 МБ, быстрый кэш 120 МБ, отключены фоновые службы, SpareRenderer и BFCache</div>
+          </div>
+          <div class="choice-card" data-ram="balanced">
+            <div class="choice-head"><span class="dot" style="background:#f97316"></span>Balanced</div>
+            <div class="choice-desc">V8 ≤ 640 МБ, отключены фоновые службы и резервный рендер, максимум плавности</div>
+          </div>
+          <div class="choice-card" data-ram="standard">
+            <div class="choice-head"><span class="dot" style="background:#5865f2"></span>Standard</div>
+            <div class="choice-desc">Стандартный WebView2 без жёстких лимитов памяти</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Агрессивные механизмы экономии</div>
+        <div class="grid-3" id="tray-modes">
+          <div class="choice-card" data-tray="low_memory">
+            <div class="choice-head">Low Memory</div>
+            <div class="choice-desc">Минимум ОЗУ в трее, голос и уведомления работают</div>
+          </div>
+          <div class="choice-card" data-tray="hibernate">
+            <div class="choice-head">Hibernate (Заморозка)</div>
+            <div class="choice-desc">TrySuspend — замораживает вкладку почти в 0 ОЗУ</div>
+          </div>
+          <div class="choice-card" data-tray="keep_active">
+            <div class="choice-head">Keep Active</div>
+            <div class="choice-desc">Только скрывает окно без сброса</div>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Оптимизатор медиа и видео вне экрана</div>
+            <div class="row-desc">Паузит скрытые GIF/видео и включает lazy-load изображений (маски/шапки аватарок и эффекты профиля остаются видны!)</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="aggressive-dom" /><span class="slider"></span></label>
+        </div>
+
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Освобождать ОЗУ при потере фокуса (Trim on Blur)</div>
+            <div class="row-desc">Через 10 сек после перехода в игру/браузер сбрасывает неиспользуемую память WebView2</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="trim-on-blur" /><span class="slider"></span></label>
+        </div>
+
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Windows EcoQoS в фоне / играх</div>
+            <div class="row-desc">Включает Efficiency Mode и понижает приоритет WebView2 в фоне — не ворует FPS</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="eco-qos" /><span class="slider"></span></label>
+        </div>
+
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Отключить аппаратное ускорение (GPU) — максимальный сброс ОЗУ</div>
+            <div class="row-desc">Полностью убирает отдельный GPU-процесс WebView2 (экономия 120–220 МБ ОЗУ сразу! Требует перезапуска)</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="disable-gpu" /><span class="slider"></span></label>
+        </div>
+
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Интервал авто-очистки ОЗУ в фоне / трее (сек)</div>
+            <div class="row-desc">Автоматически сбрасывает неиспользуемую память каждые N сек, пока окно в фоне или трее (не фризит активный чат); 0 — отключить</div>
+          </div>
+          <input type="number" id="auto-trim-sec" min="0" max="3600" style="width:110px" />
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: SYSTEM -->
+    <section class="tab" id="tab-system">
+      <div>
+        <h2>Ветка Discord и система</h2>
+        <div class="subtitle">Выбор канала Discord, интерфейс лаунчера, трей и автозапуск Windows</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Ветка Discord (переключается мгновенно)</div>
+        <div class="grid-3" id="branch-choices">
+          <div class="choice-card" data-branch="stable">
+            <div class="choice-head"><span class="dot" style="background:#5865f2"></span>Stable</div>
+            <div class="choice-desc">discord.com/app</div>
+          </div>
+          <div class="choice-card" data-branch="ptb">
+            <div class="choice-head"><span class="dot" style="background:#38bdf8"></span>PTB</div>
+            <div class="choice-desc">ptb.discord.com/app</div>
+          </div>
+          <div class="choice-card" data-branch="canary">
+            <div class="choice-head"><span class="dot" style="background:#facc15"></span>Canary</div>
+            <div class="choice-desc">canary.discord.com/app</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Фишки лаунчера и система</div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Показывать потребление ОЗУ в заголовке окна</div>
+            <div class="row-desc">Отображает «Rustcord • Stable • 118 МБ ОЗУ» в реальном времени</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="show-ram-title" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Плавающая мини-кнопка Rustcord поверх Discord</div>
+            <div class="row-desc">Перетаскиваемая кнопка со Звездой Давида: ЛКМ — настройки, ПКМ — турбо-очистка ОЗУ</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="show-overlay-badge" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Большая красная кнопка (LAUNCH) с искрами и текстурками</div>
+            <div class="row-desc">Объёмная перетаскиваемая красная кнопка поверх Discord — текстурки подгружаются только когда кнопка включена</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="show-red-button" /><span class="slider"></span></label>
+        </div>
+        <div style="background:#0a0808;border:1px solid var(--border);border-radius:9px;padding:11px 12px;display:flex;flex-direction:column;gap:8px;">
+          <div class="row">
+            <div class="row-info">
+              <div class="row-label" style="font-size:12.5px;">Папка текстурок частиц (.png / .svg / .webp / .gif / .jpg)</div>
+              <div class="readonly-code" id="particles-dir-path" style="margin-top:4px;padding:6px 8px;">—</div>
+            </div>
+          </div>
+          <div class="row-desc" id="particles-file-list">Загруженные текстурки: —</div>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="btn-open-particles">📂 Открыть папку текстурок</button>
+            <button class="btn" id="btn-reload-particles">🔄 Обновить текстурки</button>
+            <button class="btn btn-danger" id="btn-test-red">🔴 Тест залпа</button>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Автоматически включать Игровой режим при закрытии окна (✕)</div>
+            <div class="row-desc">Кнопка «✕» прячет Discord в трей, включает EcoQoS + LowMemory и сбрасывает ОЗУ, оставляя голос активным</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="auto-game-mode" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Сворачивать в трей при закрытии окна</div>
+            <div class="row-desc">Если «Авто-игровой режим» выключен, просто сворачивает в трей вместо выхода</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="minimize-to-tray" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Запускать свёрнутым в трей</div>
+            <div class="row-desc">Идеально в связке с автозапуском Windows</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="start-minimized" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Автозапуск вместе с Windows</div>
+            <div class="row-desc">HKCU\Software\Microsoft\Windows\CurrentVersion\Run</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="autostart" /><span class="slider"></span></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Встроенные утилиты Discord (0 сторонних плагинов)</div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Прочитать все уведомления (ReadAllNotifications)</div>
+            <div class="row-desc">Кнопка «✓ Все» над списком серверов и «✓» в верхней панели — мгновенно снимает все непрочитанные</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="feat-read-all" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Закреплённые ЛС (PinDMs)</div>
+            <div class="row-desc">Кнопка 📌 при наведении на личные чаты — держит важные переписки в самом верху списка</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="feat-pin-dms" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Лог друзей и серверов (RelationshipNotifier)</div>
+            <div class="row-desc">Уведомляет, если вас удалили из друзей, друг сменил ник или вас кикнули с сервера (иконка 🔔 сверху)</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="feat-rel-notifier" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Быстрые действия с профилем (1 клик)</div>
+            <div class="row-desc">Кнопки «Аватар HD», «Баннер HD» и «ID» прямо в карточке пользователя</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="feat-profile-actions" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Скрыть баннеры Nitro, Магазин и кнопки подарков</div>
+            <div class="row-desc">Убирает лишние промо-блоки из интерфейса</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="hide-nitro" /><span class="slider"></span></label>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: PROXY -->
+    <section class="tab" id="tab-proxy">
+      <div>
+        <h2>Прокси (HTTP / SOCKS5)</h2>
+        <div class="subtitle">Маршрутизация трафика Discord через локальный или удалённый прокси-сервер</div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Использовать прокси для Discord</div>
+            <div class="row-desc">Передаётся в WebView2 через --proxy-server (требует перезапуска)</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="proxy-enabled" /><span class="slider"></span></label>
+        </div>
+
+        <div class="grid-3">
+          <div>
+            <label class="field-label">Протокол</label>
+            <select id="proxy-type">
+              <option value="socks5">SOCKS5</option>
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+              <option value="custom">Custom rule</option>
+            </select>
+          </div>
+          <div id="proxy-host-wrap">
+            <label class="field-label">Хост</label>
+            <input type="text" id="proxy-host" placeholder="127.0.0.1" />
+          </div>
+          <div id="proxy-port-wrap">
+            <label class="field-label">Порт</label>
+            <input type="number" id="proxy-port" min="1" max="65535" placeholder="1080" />
+          </div>
+        </div>
+
+        <div id="proxy-custom-wrap" style="display:none;">
+          <label class="field-label">Собственное правило --proxy-server (например socks5://127.0.0.1:10808)</label>
+          <input type="text" id="proxy-custom" placeholder="socks5://127.0.0.1:10808" />
+        </div>
+
+        <div>
+          <label class="field-label">Исключения (Bypass list)</label>
+          <input type="text" id="proxy-bypass" placeholder="localhost;127.0.0.1;<local>" />
+        </div>
+
+        <div class="row">
+          <div class="row-info">
+            <div class="row-label">Резолвить DNS через SOCKS5 (рекомендуется)</div>
+            <div class="row-desc">Передаёт DNS-запросы в прокси и отключает утечки QUIC/UDP — помогает при блокировках провайдера</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="proxy-dns" /><span class="slider"></span></label>
+        </div>
+
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btn-test-proxy">🔌 Проверить подключение к прокси</button>
+        </div>
+        <div class="row-desc" id="proxy-test-result">Укажите хост и порт вашего локального/удалённого прокси (например 127.0.0.1 и 1080) и нажмите проверку.</div>
+      </div>
+    </section>
+
+    <!-- TAB 4: THEMES & CSS -->
+    <section class="tab" id="tab-themes">
+      <div>
+        <h2>Темы и кастомный CSS</h2>
+        <div class="subtitle">Мгновенное применение тем и стилей без перезагрузки Discord</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Встроенные темы</span>
+          <button class="btn" id="btn-open-themes">Открыть папку .css тем</button>
+        </div>
+
+        <div>
+          <label class="field-label">Вариант отображения выбранной темы (применяется сразу на все темы)</label>
+          <div class="grid-3" id="theme-styles">
+            <div class="choice-card" data-tstyle="solid">
+              <div class="choice-head">⬛ Без градиента</div>
+              <div class="choice-desc">Чистая сплошная заливка (минимум ОЗУ GPU)</div>
+            </div>
+            <div class="choice-card" data-tstyle="gradient_soft">
+              <div class="choice-head">🌗 Градиент (Мягкий)</div>
+              <div class="choice-desc">Менее яркий, плавный и комфортный для глаз</div>
+            </div>
+            <div class="choice-card" data-tstyle="gradient_vivid">
+              <div class="choice-head">🌈 Градиент (Яркий)</div>
+              <div class="choice-desc">Более яркий, сочный и плавный переход</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2" id="theme-list"></div>
+
+        <div class="row" style="margin-top:4px;">
+          <div class="row-info">
+            <div class="row-label">Уменьшить анимации и отключить blur</div>
+            <div class="row-desc">Снижает нагрузку на GPU и ОЗУ при скролле</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="reduce-motion" /><span class="slider"></span></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Собственный CSS</span>
+          <button class="btn btn-primary" id="btn-preview-css">Применить на лету</button>
+        </div>
+        <textarea class="code" id="custom-css" placeholder="/* Вставьте свой CSS — применяется мгновенно */"></textarea>
+        <div class="row-desc" id="themes-dir-hint">Внешние файлы *.css из папки тем также подгружаются автоматически.</div>
+      </div>
+    </section>
+
+    <!-- TAB 5: CACHE & FLAGS -->
+    <section class="tab" id="tab-cache">
+      <div>
+        <h2>Кэш и флаги запуска</h2>
+        <div class="subtitle">Очистка дискового кэша WebView2 и ручная настройка аргументов Chromium</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Хранилище и кэш WebView2</span>
+          <button class="btn" id="btn-open-data">Открыть папку профиля</button>
+        </div>
+        <div class="grid-2">
+          <div class="stat-box">
+            <div class="stat-label">Очищаемый кэш (безопасно)</div>
+            <div class="stat-value accent" id="stat-cache-mb">—</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Весь профиль (включая вход)</div>
+            <div class="stat-value" id="stat-profile-mb">—</div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btn-clear-cache">Очистить кэш (сохранить вход)</button>
+          <button class="btn btn-danger" id="btn-reset-profile">Полный сброс профиля</button>
+        </div>
+        <div class="row-desc">Очистка перезапустит Rustcord, чтобы гарантированно удалить заблокированные файлы.</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Дополнительные флаги запуска WebView2</div>
+        <div>
+          <label class="field-label">Пользовательские аргументы Chromium (через пробел)</label>
+          <input type="text" id="custom-flags" placeholder="--force-dark-mode --disable-smooth-scrolling" />
+        </div>
+        <div>
+          <label class="field-label">Итоговые аргументы WebView2</label>
+          <div class="readonly-code" id="effective-args">—</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="status-pill" id="status-pill">Готово</div>
+    <div class="btn-row">
+      <button class="btn" id="btn-save">Сохранить</button>
+      <button class="btn btn-primary" id="btn-save-restart" style="display:none;">Сохранить и перезапустить</button>
+    </div>
+  </footer>
+</div>

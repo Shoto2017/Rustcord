@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Compiled binaries & debug symbols (publish binaries via GitHub Releases)
+*.exe
+*.pdb
+*.dll
+*.lib
+
+# Local configs, logs, secrets & OS junk
+config.json
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
