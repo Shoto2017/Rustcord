@@ -760,6 +760,10 @@ const CORE_SHELL_CSS: &str = r#"
   font-size: 12px;
   outline: none;
 }
+#rustcord-titlebar .rc-tb-btn svg {
+  pointer-events: none;
+  display: block;
+}
 #rustcord-titlebar .rc-tb-btn:hover {
   background: rgba(255, 255, 255, 0.09);
   color: #ffffff;
@@ -767,6 +771,9 @@ const CORE_SHELL_CSS: &str = r#"
 #rustcord-titlebar .rc-tb-btn.rc-tb-close:hover {
   background: #da373c;
   color: #ffffff;
+}
+html.rc-maximized #rustcord-resize-handles {
+  display: none !important;
 }
 
 /* Real working Reduce Motion & Disable Blur (targeted, never lags profiles) */
@@ -1067,6 +1074,74 @@ pub fn build_init_script(
     return svg;
   }}
 
+  window.__rustcordMaximized = false;
+
+  function createWinIconSvg(kind) {{
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('width', '10');
+    svg.setAttribute('height', '10');
+    svg.setAttribute('viewBox', '0 0 10 10');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+
+    if (kind === 'minimize') {{
+      const line = document.createElementNS(NS, 'line');
+      line.setAttribute('x1', '1');
+      line.setAttribute('y1', '5');
+      line.setAttribute('x2', '9');
+      line.setAttribute('y2', '5');
+      line.setAttribute('stroke', 'currentColor');
+      line.setAttribute('stroke-width', '1.25');
+      svg.appendChild(line);
+    }} else if (kind === 'maximize') {{
+      const rect = document.createElementNS(NS, 'rect');
+      rect.setAttribute('x', '1.25');
+      rect.setAttribute('y', '1.25');
+      rect.setAttribute('width', '7.5');
+      rect.setAttribute('height', '7.5');
+      rect.setAttribute('stroke', 'currentColor');
+      rect.setAttribute('stroke-width', '1.2');
+      svg.appendChild(rect);
+    }} else if (kind === 'restore') {{
+      const front = document.createElementNS(NS, 'rect');
+      front.setAttribute('x', '1.25');
+      front.setAttribute('y', '3.0');
+      front.setAttribute('width', '5.75');
+      front.setAttribute('height', '5.75');
+      front.setAttribute('stroke', 'currentColor');
+      front.setAttribute('stroke-width', '1.15');
+      const back = document.createElementNS(NS, 'path');
+      back.setAttribute('d', 'M3.25 3V1.25H8.75V6.75H7');
+      back.setAttribute('stroke', 'currentColor');
+      back.setAttribute('stroke-width', '1.15');
+      svg.appendChild(back);
+      svg.appendChild(front);
+    }} else {{
+      const p = document.createElementNS(NS, 'path');
+      p.setAttribute('d', 'M1.75 1.75L8.25 8.25M8.25 1.75L1.75 8.25');
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '1.25');
+      p.setAttribute('stroke-linecap', 'round');
+      svg.appendChild(p);
+    }}
+    return svg;
+  }}
+
+  window.__rustcordSetMaximized = function(isMax) {{
+    window.__rustcordMaximized = !!isMax;
+    const html = document.documentElement;
+    if (html) html.classList.toggle('rc-maximized', window.__rustcordMaximized);
+    const maxBtn = document.getElementById('rc-tb-max');
+    if (maxBtn) {{
+      maxBtn.title = window.__rustcordMaximized
+        ? 'Восстановить окно'
+        : 'Развернуть на весь экран (F11 — полный экран)';
+      maxBtn.textContent = '';
+      maxBtn.appendChild(createWinIconSvg(window.__rustcordMaximized ? 'restore' : 'maximize'));
+    }}
+  }};
+
   function ensureShellElements() {{
     if (!document.body) return;
 
@@ -1125,6 +1200,9 @@ pub fn build_init_script(
       swSpan.className = 'rc-tb-switch';
       aotWrap.appendChild(pinSpan);
       aotWrap.appendChild(swSpan);
+      aotWrap.addEventListener('mousedown', (e) => {{
+        e.stopPropagation();
+      }});
       aotWrap.addEventListener('click', (e) => {{
         e.preventDefault();
         e.stopPropagation();
@@ -1135,12 +1213,21 @@ pub fn build_init_script(
       }});
       controls.appendChild(aotWrap);
 
-      const makeBtn = (label, title, cls, cmd) => {{
+      const makeBtn = (label, title, cls, cmd, id, iconKind) => {{
         const b = document.createElement('button');
         b.type = 'button';
+        if (id) b.id = id;
         b.className = 'rc-tb-btn' + (cls ? ' ' + cls : '');
         b.title = title;
-        b.textContent = label;
+        if (iconKind) {{
+          b.appendChild(createWinIconSvg(iconKind));
+        }} else {{
+          b.textContent = label;
+        }}
+        b.addEventListener('mousedown', (e) => {{
+          tbDragState.pending = false;
+          e.stopPropagation();
+        }});
         b.addEventListener('click', (e) => {{
           e.preventDefault();
           e.stopPropagation();
@@ -1158,6 +1245,7 @@ pub fn build_init_script(
       if (window.__rustcordFeatures && window.__rustcordFeatures.relationship_notifier === false) {{
         relLogBtn.style.display = 'none';
       }}
+      relLogBtn.addEventListener('mousedown', (e) => {{ e.stopPropagation(); }});
       relLogBtn.addEventListener('click', (e) => {{
         e.preventDefault();
         e.stopPropagation();
@@ -1174,6 +1262,7 @@ pub fn build_init_script(
       if (window.__rustcordFeatures && window.__rustcordFeatures.read_all === false) {{
         readAllBtn.style.display = 'none';
       }}
+      readAllBtn.addEventListener('mousedown', (e) => {{ e.stopPropagation(); }});
       readAllBtn.addEventListener('click', (e) => {{
         e.preventDefault();
         e.stopPropagation();
@@ -1183,25 +1272,26 @@ pub fn build_init_script(
 
       controls.appendChild(makeBtn('⚙', 'Настройки Rustcord (F10)', '', 'open_settings'));
       controls.appendChild(makeBtn('⚡', 'Очистить ОЗУ', '', 'turbo_trim'));
-      controls.appendChild(makeBtn('─', 'Свернуть', '', 'win_minimize'));
-      controls.appendChild(makeBtn('□', 'Развернуть / Восстановить', '', 'win_maximize'));
-      controls.appendChild(makeBtn('✕', 'Закрыть (Игровой режим / Трей)', 'rc-tb-close', 'win_close'));
+      controls.appendChild(makeBtn('', 'Свернуть в панель задач', '', 'win_minimize', 'rc-tb-min', 'minimize'));
+      controls.appendChild(makeBtn('', 'Развернуть на весь экран (F11 — полный экран)', '', 'win_maximize', 'rc-tb-max', window.__rustcordMaximized ? 'restore' : 'maximize'));
+      controls.appendChild(makeBtn('', 'Закрыть (Игровой режим / Трей)', 'rc-tb-close', 'win_close', 'rc-tb-close', 'close'));
 
       bar.appendChild(left);
       bar.appendChild(controls);
       document.body.appendChild(bar);
+      window.__rustcordSetMaximized(window.__rustcordMaximized);
     }}
 
     if (!document.getElementById(RESIZE_ID)) {{
       const wrap = document.createElement('div');
       wrap.id = RESIZE_ID;
+      // Keep top/right edges clear of the three 36x28px window buttons so clicks never start resize
       const edges = [
-        ['North', 'top:0;left:6px;right:6px;height:4px;cursor:ns-resize;'],
+        ['North', 'top:0;left:8px;right:112px;height:3px;cursor:ns-resize;'],
         ['South', 'bottom:0;left:6px;right:6px;height:5px;cursor:ns-resize;'],
         ['West', 'left:0;top:6px;bottom:6px;width:5px;cursor:ew-resize;'],
-        ['East', 'right:0;top:6px;bottom:6px;width:5px;cursor:ew-resize;'],
+        ['East', 'right:0;top:28px;bottom:6px;width:5px;cursor:ew-resize;'],
         ['NorthWest', 'top:0;left:0;width:8px;height:8px;cursor:nwse-resize;'],
-        ['NorthEast', 'top:0;right:0;width:8px;height:8px;cursor:nesw-resize;'],
         ['SouthWest', 'bottom:0;left:0;width:8px;height:8px;cursor:nesw-resize;'],
         ['SouthEast', 'bottom:0;right:0;width:10px;height:10px;cursor:nwse-resize;'],
       ];
@@ -1742,7 +1832,7 @@ pub fn build_init_script(
     }}
   }});
 
-  // Hotkeys: F10 toggles Rustcord Settings overlay, Escape closes Settings or RelLog popup
+  // Hotkeys: F10 toggles Rustcord Settings overlay, F11 toggles Fullscreen, Escape closes Settings or RelLog popup
   window.addEventListener('keydown', function(e) {{
     if (e.key === 'F10') {{
       e.preventDefault();
@@ -1752,6 +1842,10 @@ pub fn build_init_script(
       }} else {{
         postIpc('open_settings');
       }}
+    }} else if (e.key === 'F11') {{
+      e.preventDefault();
+      e.stopPropagation();
+      postIpc('win_fullscreen');
     }} else if (e.key === 'Escape') {{
       if (window.__rustcordSettingsOpen && window.__rustcordCloseSettings) {{
         e.preventDefault();
@@ -1835,6 +1929,11 @@ pub fn build_toast_script(msg: &str) -> String {
     format!("if (window.__rustcordToast) window.__rustcordToast({msg_json});")
 }
 
+pub fn build_maximized_script(maximized: bool) -> String {
+    let flag = if maximized { "true" } else { "false" };
+    format!("if (window.__rustcordSetMaximized) window.__rustcordSetMaximized({flag});")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1855,5 +1954,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_titlebar_window_controls_script() {
+        let cfg = AppConfig::default();
+        let css = build_combined_css(&cfg);
+        assert!(css.contains("html.rc-maximized #rustcord-resize-handles"));
+
+        let js = build_init_script(&css, true, true, false, true, false, "[]", "[]", "{}", "• Stable");
+        assert!(js.contains("win_minimize"));
+        assert!(js.contains("win_maximize"));
+        assert!(js.contains("win_fullscreen"));
+        assert!(js.contains("win_close"));
+        assert!(js.contains("rc-tb-max"));
+        assert!(js.contains("__rustcordSetMaximized"));
+        assert_eq!(
+            build_maximized_script(true),
+            "if (window.__rustcordSetMaximized) window.__rustcordSetMaximized(true);"
+        );
+        assert_eq!(
+            build_maximized_script(false),
+            "if (window.__rustcordSetMaximized) window.__rustcordSetMaximized(false);"
+        );
     }
 }

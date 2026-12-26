@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Icon as WindowIcon, ResizeDirection, Window, WindowBuilder};
+use tao::window::{Fullscreen, Icon as WindowIcon, ResizeDirection, Window, WindowBuilder};
 use tray::{
     AppTray, ID_BRANCH_CANARY, ID_BRANCH_PTB, ID_BRANCH_STABLE, ID_CLEAR_CACHE, ID_GAME_MODE,
     ID_QUIT, ID_RELOAD, ID_SETTINGS, ID_TOGGLE, ID_TRIM_RAM,
@@ -48,6 +48,7 @@ enum UserEvent {
     MainWinDrag,
     MainWinMinimize,
     MainWinMaximize,
+    MainWinFullscreen,
     MainWinClose,
     MainWinResize(ResizeDirection),
     MainWinAlwaysOnTop(bool),
@@ -451,13 +452,17 @@ fn parse_resize_dir(s: &str) -> Option<ResizeDirection> {
 }
 
 #[cfg(windows)]
-fn apply_windows_rounded_corners(window: &Window) {
+fn apply_windows_window_theme(window: &Window, maximized: bool) {
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND,
+        DWMWCP_DONOTROUND, DWMWCP_ROUND,
     };
     let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
-    let pref: i32 = DWMWCP_ROUND;
+    let pref: i32 = if maximized {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
     let dark: i32 = 1;
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -476,7 +481,125 @@ fn apply_windows_rounded_corners(window: &Window) {
 }
 
 #[cfg(not(windows))]
-fn apply_windows_rounded_corners(_window: &Window) {}
+fn apply_windows_window_theme(_window: &Window, _maximized: bool) {}
+
+#[cfg(windows)]
+fn is_window_maximized(window: &Window) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+    let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+    unsafe { IsZoomed(hwnd) != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_window_maximized(window: &Window) -> bool {
+    window.is_maximized()
+}
+
+#[cfg(windows)]
+fn is_window_minimized(window: &Window) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+    let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+    unsafe { IsIconic(hwnd) != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_window_minimized(window: &Window) -> bool {
+    window.is_minimized()
+}
+
+/// Minimizes the window to the taskbar via Win32 `WM_SYSCOMMAND(SC_MINIMIZE)` so `tao`'s cached
+/// `WindowFlags::VISIBLE` can never accidentally turn a minimize into `SW_HIDE`.
+#[cfg(windows)]
+fn minimize_window(window: &Window) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, SC_MINIMIZE, WM_SYSCOMMAND};
+    if window.fullscreen().is_some() {
+        window.set_fullscreen(None);
+    }
+    let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        let _ = SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn minimize_window(window: &Window) {
+    if window.fullscreen().is_some() {
+        window.set_fullscreen(None);
+    }
+    window.set_minimized(true);
+}
+
+/// Toggles maximize/restore using real Win32 `IsZoomed` + `WM_SYSCOMMAND(SC_MAXIMIZE / SC_RESTORE)`
+/// so maximizing never hides the window when `tao`'s internal flags drifted, and always respects
+/// the monitor work area (taskbar) cleanly.
+#[cfg(windows)]
+fn toggle_maximize_window(window: &Window) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, SendMessageW, SC_MAXIMIZE, SC_RESTORE, WM_SYSCOMMAND,
+    };
+    if window.fullscreen().is_some() {
+        window.set_fullscreen(None);
+        return is_window_maximized(window);
+    }
+    let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        let cmd = if IsZoomed(hwnd) != 0 {
+            SC_RESTORE
+        } else {
+            SC_MAXIMIZE
+        };
+        let _ = SendMessageW(hwnd, WM_SYSCOMMAND, cmd as usize, 0);
+    }
+    // Keep tao's internal VISIBLE flag synchronized after OS state transition
+    window.set_visible(true);
+    let now_max = is_window_maximized(window);
+    apply_windows_window_theme(window, now_max);
+    now_max
+}
+
+#[cfg(not(windows))]
+fn toggle_maximize_window(window: &Window) -> bool {
+    if window.fullscreen().is_some() {
+        window.set_fullscreen(None);
+        return window.is_maximized();
+    }
+    let next = !window.is_maximized();
+    window.set_maximized(next);
+    next
+}
+
+/// Prevents an oversized saved window size (e.g. from older builds that saved maximized bounds)
+/// from making unmaximized mode indistinguishable from maximized mode.
+#[cfg(windows)]
+fn sanitize_startup_window_size(width: u32, height: u32) -> (u32, u32) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+
+    let w = width.max(720);
+    let h = height.max(500);
+    unsafe {
+        let mut work: RECT = std::mem::zeroed();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut work as *mut RECT as *mut std::ffi::c_void,
+            0,
+        ) != 0
+        {
+            let work_w = (work.right - work.left).max(800) as u32;
+            let work_h = (work.bottom - work.top).max(600) as u32;
+            if w >= work_w && h >= work_h {
+                return (1240.min(work_w.saturating_sub(80)).max(720), 800.min(work_h.saturating_sub(80)).max(500));
+            }
+        }
+    }
+    (w, h)
+}
+
+#[cfg(not(windows))]
+fn sanitize_startup_window_size(width: u32, height: u32) -> (u32, u32) {
+    (width.max(720), height.max(500))
+}
 
 /// Synchronously hides the Win32 HWND via both `tao` and native Win32 APIs so a frameless
 /// WebView2 window can never get stuck on screen as a bare white rectangle.
@@ -521,15 +644,18 @@ fn is_hwnd_visible(_window: &Window) -> bool {
 
 #[cfg(windows)]
 fn force_show_window(window: &Window) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_RESTORE, SW_SHOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SendMessageW, SetForegroundWindow, ShowWindow, SC_RESTORE, SW_SHOW, WM_SYSCOMMAND,
+    };
     let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
     window.set_visible(true);
     unsafe {
         if IsIconic(hwnd) != 0 {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SendMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
+        let _ = SetForegroundWindow(hwnd);
     }
     window.set_focus();
 }
@@ -910,6 +1036,7 @@ struct AppState {
     scheduler: SchedulerHandle,
     is_hidden: bool,
     is_focused: bool,
+    is_maximized: bool,
     in_game_mode: bool,
     hidden_since: Option<Instant>,
     settings_open: bool,
@@ -1050,6 +1177,20 @@ impl AppState {
         let _ = self.webview.evaluate_script(&script);
     }
 
+    fn sync_maximized_ui(&mut self, force: bool) {
+        let is_max = is_window_maximized(&self.window) || self.window.fullscreen().is_some();
+        if !force && is_max == self.is_maximized {
+            return;
+        }
+        self.is_maximized = is_max;
+        apply_windows_window_theme(&self.window, is_max);
+        if !self.is_hidden {
+            let _ = self
+                .webview
+                .evaluate_script(&themes::build_maximized_script(is_max));
+        }
+    }
+
     fn show_from_hidden(&mut self) {
         self.hidden_since = None;
         self.in_game_mode = false;
@@ -1066,6 +1207,7 @@ impl AppState {
             self.cfg.eco_qos_in_background,
         );
         force_show_window(&self.window);
+        self.sync_maximized_ui(true);
         self.last_title_meta.clear();
         self.worker.request_ram_stats(false);
     }
@@ -1196,8 +1338,12 @@ impl AppState {
                 self.cfg.eco_qos_in_background,
             );
             force_show_window(&self.window);
+            self.sync_maximized_ui(true);
+        } else if is_window_minimized(&self.window) {
+            force_show_window(&self.window);
+            self.sync_maximized_ui(true);
         } else {
-            self.window.set_minimized(false);
+            self.window.set_visible(true);
             self.window.set_focus();
         }
 
@@ -1330,21 +1476,22 @@ fn main() {
     let app_tray = AppTray::new(cfg.branch, &icon64_rgba).ok();
     let window_icon = WindowIcon::from_rgba(icon64_rgba, icon64_w, icon64_h).ok();
 
+    let (init_w, init_h) = sanitize_startup_window_size(cfg.window_width, cfg.window_height);
+    cfg.window_width = init_w;
+    cfg.window_height = init_h;
+
     let main_window = WindowBuilder::new()
         .with_title(MAIN_WINDOW_TITLE)
         .with_decorations(false)
         .with_resizable(true)
         .with_always_on_top(cfg.always_on_top)
-        .with_inner_size(LogicalSize::new(
-            cfg.window_width.max(720) as f64,
-            cfg.window_height.max(500) as f64,
-        ))
+        .with_inner_size(LogicalSize::new(init_w as f64, init_h as f64))
         .with_min_inner_size(LogicalSize::new(640.0, 440.0))
         .with_visible(!start_hidden)
         .with_window_icon(window_icon)
         .build(&event_loop)
         .expect("Failed to create main Rustcord window");
-    apply_windows_rounded_corners(&main_window);
+    apply_windows_window_theme(&main_window, false);
 
     let main_window_id = main_window.id();
     let mut web_context = WebContext::new(Some(webview_dir.clone()));
@@ -1364,11 +1511,43 @@ fn main() {
             }
         })
         .with_ipc_handler(move |req| {
+            let body = req.body().as_str();
+            // Always allow native window chrome controls regardless of current URL/redirect state
+            match body {
+                "win_drag" => {
+                    let _ = proxy_ipc.send_event(UserEvent::MainWinDrag);
+                    return;
+                }
+                "win_minimize" => {
+                    let _ = proxy_ipc.send_event(UserEvent::MainWinMinimize);
+                    return;
+                }
+                "win_maximize" => {
+                    let _ = proxy_ipc.send_event(UserEvent::MainWinMaximize);
+                    return;
+                }
+                "win_fullscreen" => {
+                    let _ = proxy_ipc.send_event(UserEvent::MainWinFullscreen);
+                    return;
+                }
+                "win_close" => {
+                    let _ = proxy_ipc.send_event(UserEvent::MainWinClose);
+                    return;
+                }
+                other if other.starts_with("win_resize:") => {
+                    if let Some(dir) = other.strip_prefix("win_resize:").and_then(parse_resize_dir)
+                    {
+                        let _ = proxy_ipc.send_event(UserEvent::MainWinResize(dir));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+
             let origin = req.uri().to_string();
             if !is_trusted_ipc_origin(&origin) {
                 return;
             }
-            let body = req.body().as_str();
             if body.starts_with('{') {
                 let _ = proxy_ipc.send_event(UserEvent::SettingsIpc(body.to_string()));
                 return;
@@ -1379,18 +1558,6 @@ fn main() {
                 }
                 "turbo_trim" => {
                     let _ = proxy_ipc.send_event(UserEvent::TurboTrim);
-                }
-                "win_drag" => {
-                    let _ = proxy_ipc.send_event(UserEvent::MainWinDrag);
-                }
-                "win_minimize" => {
-                    let _ = proxy_ipc.send_event(UserEvent::MainWinMinimize);
-                }
-                "win_maximize" => {
-                    let _ = proxy_ipc.send_event(UserEvent::MainWinMaximize);
-                }
-                "win_close" => {
-                    let _ = proxy_ipc.send_event(UserEvent::MainWinClose);
                 }
                 "win_aot:1" => {
                     let _ = proxy_ipc.send_event(UserEvent::MainWinAlwaysOnTop(true));
@@ -1405,11 +1572,7 @@ fn main() {
                     let _ = proxy_ipc.send_event(UserEvent::UnreadPings(false));
                 }
                 other => {
-                    if let Some(dir_str) = other.strip_prefix("win_resize:") {
-                        if let Some(dir) = parse_resize_dir(dir_str) {
-                            let _ = proxy_ipc.send_event(UserEvent::MainWinResize(dir));
-                        }
-                    } else if let Some(url) = other.strip_prefix("open_url:") {
+                    if let Some(url) = other.strip_prefix("open_url:") {
                         if is_trusted_discord_origin(&origin) {
                             open_in_external_browser(url);
                         }
@@ -1478,6 +1641,7 @@ fn main() {
         scheduler,
         is_hidden: start_hidden,
         is_focused: !start_hidden,
+        is_maximized: false,
         in_game_mode: false,
         hidden_since: if start_hidden {
             Some(Instant::now())
@@ -1531,11 +1695,14 @@ fn main() {
                                     st.focused = true;
                                     st.hidden_defer = None;
                                 });
+                                // Keep tao's internal WindowFlags::VISIBLE in sync when shown externally
+                                app.window.set_visible(true);
                                 memory::apply_visible_state(
                                     &app.webview,
                                     app.cfg.tray_memory_mode,
                                     app.cfg.eco_qos_in_background,
                                 );
+                                app.sync_maximized_ui(true);
                                 return;
                             }
                             app.is_focused = focused;
@@ -1549,7 +1716,8 @@ fn main() {
                             }
                         }
                         WindowEvent::Resized(size) => {
-                            if size.width == 0 || size.height == 0 {
+                            if size.width == 0 || size.height == 0 || is_window_minimized(&app.window)
+                            {
                                 // Minimized to taskbar — offload EcoQoS + trim to worker (never block UI thread)
                                 app.trigger_async_trim(
                                     app.cfg.eco_qos_in_background,
@@ -1557,13 +1725,19 @@ fn main() {
                                     false,
                                     false,
                                 );
-                            } else if size.width >= 640
-                                && size.height >= 440
-                                && !app.window.is_maximized()
-                            {
-                                let scale = app.window.scale_factor();
-                                app.cfg.window_width = (size.width as f64 / scale).round() as u32;
-                                app.cfg.window_height = (size.height as f64 / scale).round() as u32;
+                            } else {
+                                app.sync_maximized_ui(false);
+                                if size.width >= 640
+                                    && size.height >= 440
+                                    && !is_window_maximized(&app.window)
+                                    && app.window.fullscreen().is_none()
+                                {
+                                    let scale = app.window.scale_factor();
+                                    app.cfg.window_width =
+                                        (size.width as f64 / scale).round() as u32;
+                                    app.cfg.window_height =
+                                        (size.height as f64 / scale).round() as u32;
+                                }
                             }
                         }
                         _ => {}
@@ -1607,6 +1781,7 @@ fn main() {
                     app.set_settings_open(false);
                     app.last_title_meta.clear();
                     app.apply_live_ui(true);
+                    app.sync_maximized_ui(true);
                     // Non-blocking RAM telemetry refresh (keep Working Set warm for instant first clicks!)
                     app.worker.request_ram_stats(false);
                 }
@@ -1616,11 +1791,23 @@ fn main() {
                 }
 
                 UserEvent::MainWinMinimize => {
-                    app.window.set_minimized(true);
+                    minimize_window(&app.window);
                 }
 
                 UserEvent::MainWinMaximize => {
-                    app.window.set_maximized(!app.window.is_maximized());
+                    let _ = toggle_maximize_window(&app.window);
+                    app.sync_maximized_ui(true);
+                }
+
+                UserEvent::MainWinFullscreen => {
+                    if app.window.fullscreen().is_some() {
+                        app.window.set_fullscreen(None);
+                    } else {
+                        app.window.set_visible(true);
+                        app.window
+                            .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    }
+                    app.sync_maximized_ui(true);
                 }
 
                 UserEvent::MainWinClose => {
@@ -1635,6 +1822,9 @@ fn main() {
 
                 UserEvent::MainWinAlwaysOnTop(enabled) => {
                     app.cfg.always_on_top = enabled;
+                    if !app.is_hidden {
+                        app.window.set_visible(true);
+                    }
                     app.window.set_always_on_top(enabled);
                     let _ = app.cfg.save();
                 }
@@ -2062,5 +2252,10 @@ mod tests {
             Some(ResizeDirection::SouthEast)
         ));
         assert!(parse_resize_dir("Invalid").is_none());
+
+        let (sw, sh) = sanitize_startup_window_size(100, 100);
+        assert_eq!((sw, sh), (720, 500));
+        let (nw, nh) = sanitize_startup_window_size(1240, 800);
+        assert_eq!((nw, nh), (1240, 800));
     }
 }
