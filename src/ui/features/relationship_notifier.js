@@ -2,10 +2,11 @@
   if (window.__rcRelNotifierInit) return;
   window.__rcRelNotifierInit = true;
 
-  const SNAP_KEY = 'rc_rel_snap_v1';
+  const SNAP_KEY_PREFIX = 'rc_rel_snap_v2_';
   const POPUP_ID = 'rc-rel-log-popup';
   const MAX_LOG = 50;
 
+  let currentAccountId = '';
   let friendMap = new Map(); // userId -> displayName
   let guildMap = new Map();  // guildId -> guildName
   let logEntries = [];       // { time, icon, text }
@@ -60,9 +61,15 @@
     if (pop) renderPopupContent(pop);
   }
 
-  function loadPrevSnapshot() {
+  function snapKeyFor(accountId) {
+    return accountId ? SNAP_KEY_PREFIX + String(accountId) : '';
+  }
+
+  function loadPrevSnapshot(accountId) {
     try {
-      const raw = localStorage.getItem(SNAP_KEY);
+      const key = snapKeyFor(accountId);
+      if (!key) return null;
+      const raw = localStorage.getItem(key);
       if (!raw) return null;
       return JSON.parse(raw);
     } catch (_) {
@@ -71,16 +78,20 @@
   }
 
   function saveSnapshot() {
+    if (!isEnabled() || !currentAccountId) return;
     try {
+      const key = snapKeyFor(currentAccountId);
+      if (!key) return;
       const friends = {};
       friendMap.forEach((v, k) => { friends[k] = v; });
       const guilds = {};
       guildMap.forEach((v, k) => { guilds[k] = v; });
-      localStorage.setItem(SNAP_KEY, JSON.stringify({ friends, guilds }));
+      localStorage.setItem(key, JSON.stringify({ friends, guilds }));
     } catch (_) {}
   }
 
   function syncFromStores(checkOfflineDiff) {
+    if (!isEnabled()) return false;
     const core = window.__rcCore;
     if (!core) return false;
     const RelStore = core.RelationshipStore();
@@ -89,7 +100,17 @@
     if (!RelStore || !UserStore || !GuildStore) return false;
 
     const currentUser = UserStore.getCurrentUser();
-    if (!currentUser) return false;
+    if (!currentUser || !currentUser.id) return false;
+    const accountId = String(currentUser.id);
+    const switchedAccount = currentAccountId !== '' && currentAccountId !== accountId;
+    currentAccountId = accountId;
+    if (switchedAccount) {
+      logEntries = [];
+      unreadLogCount = 0;
+      updateBellBadge();
+      const pop = document.getElementById(POPUP_ID);
+      if (pop) renderPopupContent(pop);
+    }
 
     const rels = RelStore.getRelationships() || {};
     const newFriends = new Map();
@@ -111,8 +132,8 @@
       if (g && g.name) newGuilds.set(gid, g.name);
     }
 
-    if (checkOfflineDiff && newFriends.size + newGuilds.size > 0) {
-      const prev = loadPrevSnapshot();
+    if (checkOfflineDiff && !switchedAccount && newFriends.size + newGuilds.size > 0) {
+      const prev = loadPrevSnapshot(accountId);
       if (prev && prev.friends && prev.guilds) {
         let diffCount = 0;
         const prevFriends = prev.friends;
@@ -141,6 +162,9 @@
             }
           }
         }
+        if (diffCount > 5) {
+          pushEvent('ℹ️', `И ещё ${diffCount - 5} изменений в друзьях/серверах за время оффлайна`);
+        }
       }
     }
 
@@ -161,6 +185,7 @@
     subscribed = true;
 
     Dispatcher.subscribe('RELATIONSHIP_ADD', (e) => {
+      if (!isEnabled()) return;
       try {
         const rel = e && e.relationship;
         if (!rel || rel.type !== 1) return;
@@ -172,6 +197,7 @@
     });
 
     Dispatcher.subscribe('RELATIONSHIP_REMOVE', (e) => {
+      if (!isEnabled()) return;
       try {
         const rel = e && e.relationship;
         if (!rel) return;
@@ -187,6 +213,7 @@
     });
 
     Dispatcher.subscribe('USER_UPDATE', (e) => {
+      if (!isEnabled()) return;
       try {
         const u = e && e.user;
         if (!u || !u.id) return;
@@ -203,6 +230,7 @@
     });
 
     Dispatcher.subscribe('GUILD_CREATE', (e) => {
+      if (!isEnabled()) return;
       try {
         const g = e && e.guild;
         if (g && g.id && g.name) {
@@ -213,6 +241,7 @@
     });
 
     Dispatcher.subscribe('GUILD_DELETE', (e) => {
+      if (!isEnabled()) return;
       try {
         const g = e && e.guild;
         if (!g || !g.id || g.unavailable) return;
@@ -225,6 +254,7 @@
     });
 
     Dispatcher.subscribe('CONNECTION_OPEN', () => {
+      if (!isEnabled()) return;
       setTimeout(() => syncFromStores(true), 2500);
     });
   }
@@ -308,13 +338,32 @@
   }, true);
 
   function tickInit() {
+    if (!isEnabled()) return;
     if (!subscribed) attachFluxListeners();
     if (!initialSynced) syncFromStores(true);
     updateBellBadge();
   }
 
-  setInterval(() => {
-    if (!subscribed || !initialSynced) tickInit();
+  window.__rcSyncRelNotifier = function() {
+    if (!isEnabled()) {
+      const pop = document.getElementById(POPUP_ID);
+      if (pop) pop.remove();
+      unreadLogCount = 0;
+      updateBellBadge();
+    } else {
+      if (!subscribed) attachFluxListeners();
+      // Always resync current maps when re-enabled so friendMap/guildMap aren't stale
+      syncFromStores(!initialSynced);
+      updateBellBadge();
+    }
+  };
+
+  const initTimer = setInterval(() => {
+    if (subscribed && initialSynced) {
+      clearInterval(initTimer);
+      return;
+    }
+    tickInit();
   }, 3500);
   setTimeout(tickInit, 2000);
 })();

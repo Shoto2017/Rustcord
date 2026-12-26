@@ -383,17 +383,36 @@
     candidates.forEach((card) => decorateProfileCard(card));
   }
 
-  let rafScheduled = false;
+  let scanDebounceTimer = null;
   function scheduleScan() {
-    if (rafScheduled || document.hidden) return;
-    rafScheduled = true;
-    requestAnimationFrame(() => {
-      rafScheduled = false;
-      scanProfiles();
-    });
+    if (scanDebounceTimer || document.hidden || !isEnabled()) return;
+    scanDebounceTimer = setTimeout(() => {
+      scanDebounceTimer = null;
+      if (!document.hidden && isEnabled()) {
+        requestAnimationFrame(scanProfiles);
+      }
+    }, 60);
   }
 
-  // Event-driven MutationObserver on Discord's popout/modal layer containers (zero cost on normal clicks!)
+  function isLikelyProfileMutation(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const cls = typeof node.className === 'string' ? node.className : '';
+    if (cls.includes('tooltip') || cls.includes('menu_') || cls.includes('rc-')) return false;
+    if (
+      node.getAttribute('role') === 'dialog' ||
+      node.tagName === 'ASIDE' ||
+      cls.includes('userPopout') ||
+      cls.includes('userProfile') ||
+      cls.includes('popout') ||
+      cls.includes('modal') ||
+      cls.includes('layer_')
+    ) {
+      return true;
+    }
+    return !!(node.querySelector && node.querySelector('[role="dialog"], [class*="userPopout"], [class*="userProfile"], img[src*="/avatars/"]'));
+  }
+
+  // Event-driven MutationObserver on Discord's popout/modal layer containers (ignores tooltips & menus)
   const observedContainers = new WeakSet();
   function attachLayerObservers() {
     if (document.hidden || !isEnabled()) return;
@@ -403,10 +422,15 @@
       if (observedContainers.has(el)) continue;
       observedContainers.add(el);
       const mo = new MutationObserver((mutations) => {
+        if (!isEnabled()) return;
         for (let j = 0; j < mutations.length; j++) {
-          if (mutations[j].addedNodes && mutations[j].addedNodes.length > 0) {
-            scheduleScan();
-            return;
+          const added = mutations[j].addedNodes;
+          if (!added || added.length === 0) continue;
+          for (let k = 0; k < added.length; k++) {
+            if (isLikelyProfileMutation(added[k])) {
+              scheduleScan();
+              return;
+            }
           }
         }
       });
@@ -414,8 +438,23 @@
     }
   }
 
+  window.__rcSyncProfileActions = function() {
+    if (!isEnabled()) {
+      document.querySelectorAll('.' + BAR_CLASS).forEach((el) => el.remove());
+      return;
+    }
+    attachLayerObservers();
+    scanProfiles();
+  };
+
   setInterval(() => {
-    if (document.hidden || !isEnabled()) return;
+    if (document.hidden) return;
+    if (!isEnabled()) {
+      if (document.querySelector('.' + BAR_CLASS)) {
+        document.querySelectorAll('.' + BAR_CLASS).forEach((el) => el.remove());
+      }
+      return;
+    }
     attachLayerObservers();
     // Lightweight refresh only when a DM right-hand profile sidebar is mounted
     if (document.querySelector('aside[class*="profilePanel"], .user-profile-sidebar')) {

@@ -1,8 +1,18 @@
 use crate::config::AppConfig;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 const MAX_TEXTURE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB safety cap per texture
+static TEXTURE_NAMES_CACHE: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
+
+pub fn invalidate_texture_names_cache() {
+    if let Some(lock) = TEXTURE_NAMES_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
 
 const DEFAULT_SPARK_ORANGE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <defs>
@@ -69,7 +79,7 @@ fn mime_for_ext(ext: &str) -> Option<&'static str> {
 
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i < input.len() {
         let b0 = input[i] as u32;
@@ -96,6 +106,13 @@ fn base64_encode(input: &[u8]) -> String {
 
 /// Lists valid image texture filenames in `%APPDATA%\Rustcord\particles\` without reading file bytes.
 pub fn list_texture_names() -> Vec<String> {
+    let lock = TEXTURE_NAMES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
+        }
+    }
+
     ensure_default_textures();
     let dir = particles_dir();
     let mut names = Vec::new();
@@ -123,6 +140,9 @@ pub fn list_texture_names() -> Vec<String> {
         }
     }
 
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(names.clone());
+    }
     names
 }
 
@@ -161,6 +181,9 @@ pub fn load_textures() -> (Vec<String>, Vec<String>) {
         }
     }
 
+    if let Ok(mut guard) = TEXTURE_NAMES_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(names.clone());
+    }
     (data_urls, names)
 }
 

@@ -8,7 +8,7 @@ use std::process::Command;
 
 fn encode_ico_entry_bmp(rgba: &[u8], size: u32) -> Vec<u8> {
     let pixel_bytes = (size * size * 4) as usize;
-    let mask_row_stride = (((size + 31) / 32) * 4) as usize;
+    let mask_row_stride = (size.div_ceil(32) * 4) as usize;
     let mask_bytes = mask_row_stride * (size as usize);
     let mut buf = Vec::with_capacity(40 + pixel_bytes + mask_bytes);
 
@@ -148,6 +148,10 @@ fn main() {
 
         if ok && res_path.exists() {
             println!("cargo:rustc-link-arg={}", res_path.display());
+        } else {
+            println!("cargo:warning=rc.exe failed to compile rustcord.rc; executable will have no embedded icon");
         }
+    } else {
+        println!("cargo:warning=rc.exe not found; executable will be built without an embedded icon");
     }
 }

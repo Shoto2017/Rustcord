@@ -1,19 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscordBranch {
+    #[default]
     Stable,
     Ptb,
     Canary,
-}
-
-impl Default for DiscordBranch {
-    fn default() -> Self {
-        Self::Stable
-    }
 }
 
 impl DiscordBranch {
@@ -34,19 +30,14 @@ impl DiscordBranch {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RamPreset {
+    #[default]
     Extreme,
     UltraLow,
     Balanced,
     Standard,
-}
-
-impl Default for RamPreset {
-    fn default() -> Self {
-        Self::Extreme
-    }
 }
 
 impl RamPreset {
@@ -105,39 +96,25 @@ impl RamPreset {
             ],
         }
     }
-
-    pub fn prefers_low_memory_always(self) -> bool {
-        false
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrayMemoryMode {
+    #[default]
     LowMemory,
     Hibernate,
     KeepActive,
 }
 
-impl Default for TrayMemoryMode {
-    fn default() -> Self {
-        Self::LowMemory
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyType {
+    #[default]
     Socks5,
     Http,
     Https,
     Custom,
-}
-
-impl Default for ProxyType {
-    fn default() -> Self {
-        Self::Socks5
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,38 +144,110 @@ impl Default for ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// Cleans accidental scheme prefixes or trailing slashes / host:port pasted into `host`.
-    pub fn normalized_host_port(&self) -> Option<(String, u16)> {
-        let mut raw = self.host.trim().to_string();
+    /// Parses a host[:port] / scheme://host[:port] / [ipv6]:port string into `(host, port)`.
+    /// If `default_port` is `None`, an explicit port is required.
+    fn parse_host_port_str(input: &str, default_port: Option<u16>) -> Option<(String, u16)> {
+        let mut raw = input.trim();
+        if raw.is_empty() || raw.chars().any(|c| c.is_control() || c == '"' || c == '\'') {
+            return None;
+        }
+        // Handle Chromium per-scheme rules such as "http=127.0.0.1:8080;https=..."
+        if let Some((first, _)) = raw.split_once(';') {
+            raw = first.trim();
+        }
+        if let Some((scheme_lhs, rhs)) = raw.split_once('=') {
+            if !scheme_lhs.contains(':') && !scheme_lhs.contains('/') {
+                raw = rhs.trim();
+            }
+        }
         for prefix in ["socks5://", "socks4://", "http://", "https://"] {
-            if let Some(stripped) = raw
-                .to_ascii_lowercase()
-                .strip_prefix(prefix)
-                .map(|_| raw[prefix.len()..].to_string())
-            {
-                raw = stripped;
+            if raw.len() >= prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                raw = &raw[prefix.len()..];
                 break;
             }
         }
         if let Some((before_slash, _)) = raw.split_once('/') {
-            raw = before_slash.to_string();
+            raw = before_slash;
+        }
+        // Strip optional credentials (user:pass@host:port) when extracting host/port
+        if let Some((_, after_at)) = raw.rsplit_once('@') {
+            raw = after_at;
         }
         let raw = raw.trim();
-        if raw.is_empty() {
+        if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'') {
             return None;
         }
-        // Handle pasted "host:port" (ignore IPv6 brackets)
-        if !raw.starts_with('[') {
-            if let Some((h, p_str)) = raw.rsplit_once(':') {
-                if let Ok(parsed_port) = p_str.trim().parse::<u16>() {
-                    let h = h.trim();
-                    if !h.is_empty() {
-                        return Some((h.to_string(), parsed_port));
-                    }
-                }
+
+        // Bracketed IPv6: "[::1]:1080" or "[::1]"
+        if let Some(after_open) = raw.strip_prefix('[') {
+            let (addr, rest) = after_open.split_once(']')?;
+            let addr = addr.trim();
+            if addr.is_empty() {
+                return None;
             }
+            let host = format!("[{addr}]");
+            if rest.is_empty() {
+                let port = default_port.filter(|&p| p > 0)?;
+                return Some((host, port));
+            }
+            let port_str = rest.strip_prefix(':')?;
+            let port = port_str.trim().parse::<u16>().ok().filter(|&p| p > 0)?;
+            return Some((host, port));
         }
-        Some((raw.to_string(), self.port))
+
+        // Unbracketed IPv6 literal (contains >= 2 colons, e.g. "::1")
+        if raw.matches(':').count() >= 2 {
+            let port = default_port.filter(|&p| p > 0)?;
+            return Some((format!("[{raw}]"), port));
+        }
+
+        // Standard "host:port"
+        if let Some((h, p_str)) = raw.rsplit_once(':') {
+            let h = h.trim();
+            let port = p_str.trim().parse::<u16>().ok().filter(|&p| p > 0)?;
+            if h.is_empty() {
+                return None;
+            }
+            return Some((h.to_string(), port));
+        }
+
+        let port = default_port.filter(|&p| p > 0)?;
+        Some((raw.to_string(), port))
+    }
+
+    /// Cleans accidental scheme prefixes or trailing slashes / host:port pasted into `host`.
+    pub fn normalized_host_port(&self) -> Option<(String, u16)> {
+        Self::parse_host_port_str(&self.host, Some(self.port))
+    }
+
+    /// Extracts `(host, port)` for connectivity testing and SOCKS5 DNS `EXCLUDE` rules,
+    /// supporting both structured proxy types and `ProxyType::Custom`.
+    pub fn target_host_port(&self) -> Option<(String, u16)> {
+        match self.proxy_type {
+            ProxyType::Custom => Self::parse_host_port_str(&self.custom_rule, None),
+            _ => self.normalized_host_port(),
+        }
+    }
+
+    fn sanitize_bypass_list(raw: &str) -> String {
+        raw.split(';')
+            .map(|part| {
+                part.chars()
+                    .filter(|c| !c.is_control() && *c != '"' && *c != '\'')
+                    .collect::<String>()
+            })
+            .map(|part| part.trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn format_cli_arg(flag: &str, value: &str) -> String {
+        if value.chars().any(char::is_whitespace) {
+            format!("{flag}=\"{value}\"")
+        } else {
+            format!("{flag}={value}")
+        }
     }
 
     pub fn to_browser_args(&self) -> Vec<String> {
@@ -207,27 +256,41 @@ impl ProxyConfig {
         }
         let (server, is_socks5, exclude_host) = match self.proxy_type {
             ProxyType::Custom => {
-                let rule = self.custom_rule.trim().to_string();
-                let is_s5 = rule.to_ascii_lowercase().starts_with("socks5://");
-                (rule, is_s5, "127.0.0.1".to_string())
+                let rule: String = self
+                    .custom_rule
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() && *c != '"')
+                    .collect();
+                let lower = rule.to_ascii_lowercase();
+                let is_s5 = lower.starts_with("socks5://")
+                    || lower.contains("socks5://")
+                    || lower.starts_with("socks5=");
+                let host = Self::parse_host_port_str(&rule, None)
+                    .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']').to_string())
+                    .unwrap_or_else(|| "127.0.0.1".to_string());
+                (rule, is_s5, host)
             }
             ProxyType::Socks5 => {
                 let Some((host, port)) = self.normalized_host_port() else {
                     return Vec::new();
                 };
-                (format!("socks5://{}:{}", host, port), true, host)
+                let excl = host.trim_matches(|c| c == '[' || c == ']').to_string();
+                (format!("socks5://{}:{}", host, port), true, excl)
             }
             ProxyType::Http => {
                 let Some((host, port)) = self.normalized_host_port() else {
                     return Vec::new();
                 };
-                (format!("http://{}:{}", host, port), false, host)
+                let excl = host.trim_matches(|c| c == '[' || c == ']').to_string();
+                (format!("http://{}:{}", host, port), false, excl)
             }
             ProxyType::Https => {
                 let Some((host, port)) = self.normalized_host_port() else {
                     return Vec::new();
                 };
-                (format!("https://{}:{}", host, port), false, host)
+                let excl = host.trim_matches(|c| c == '[' || c == ']').to_string();
+                (format!("https://{}:{}", host, port), false, excl)
             }
         };
 
@@ -236,57 +299,48 @@ impl ProxyConfig {
         }
 
         let mut args = vec![
-            format!("--proxy-server={}", server),
+            Self::format_cli_arg("--proxy-server", &server),
             // Prevent QUIC/UDP bypass leaks that cause infinite loading behind proxies
             "--disable-quic".to_string(),
         ];
 
         // Force Chromium to resolve DNS remotely via SOCKS5 so ISP DNS blocks don't break Discord
         if is_socks5 && self.resolve_dns_via_proxy {
-            args.push(format!(
-                "--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE {}\"",
-                exclude_host
-            ));
+            let safe_exclude: String = exclude_host
+                .chars()
+                .filter(|c| !c.is_whitespace() && !c.is_control() && *c != '"' && *c != '\'')
+                .collect();
+            if !safe_exclude.is_empty() {
+                args.push(format!(
+                    "--host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE {}\"",
+                    safe_exclude
+                ));
+            }
         }
 
-        let bypass = self.bypass_list.trim();
+        let bypass = Self::sanitize_bypass_list(&self.bypass_list);
         if !bypass.is_empty() {
-            args.push(format!("--proxy-bypass-list={}", bypass));
+            args.push(Self::format_cli_arg("--proxy-bypass-list", &bypass));
         }
         args
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeStyle {
     Solid,
+    #[default]
     GradientSoft,
     GradientVivid,
 }
 
-impl Default for ThemeStyle {
-    fn default() -> Self {
-        Self::GradientSoft
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PinnedDm {
     pub id: String,
     pub name: String,
     pub avatar: String,
-}
-
-impl Default for PinnedDm {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            avatar: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,11 +431,15 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_dir() -> PathBuf {
-        let dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Rustcord");
-        let _ = fs::create_dir_all(&dir);
-        dir
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = dirs::config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Rustcord");
+            let _ = fs::create_dir_all(&dir);
+            dir
+        })
+        .clone()
     }
 
     pub fn config_path() -> PathBuf {
@@ -389,24 +447,36 @@ impl AppConfig {
     }
 
     pub fn themes_dir() -> PathBuf {
-        let dir = Self::config_dir().join("themes");
-        let _ = fs::create_dir_all(&dir);
-        dir
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = Self::config_dir().join("themes");
+            let _ = fs::create_dir_all(&dir);
+            dir
+        })
+        .clone()
     }
 
     pub fn particles_dir() -> PathBuf {
-        let dir = Self::config_dir().join("particles");
-        let _ = fs::create_dir_all(&dir);
-        dir
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = Self::config_dir().join("particles");
+            let _ = fs::create_dir_all(&dir);
+            dir
+        })
+        .clone()
     }
 
     pub fn webview_data_dir() -> PathBuf {
-        let dir = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Rustcord")
-            .join("webview2");
-        let _ = fs::create_dir_all(&dir);
-        dir
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Rustcord")
+                .join("webview2");
+            let _ = fs::create_dir_all(&dir);
+            dir
+        })
+        .clone()
     }
 
     pub fn load() -> Self {
@@ -428,7 +498,13 @@ impl AppConfig {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize config: {e}"))?;
-        fs::write(&path, json).map_err(|e| format!("Failed to write config: {e}"))
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, &json).map_err(|e| format!("Failed to write temp config: {e}"))?;
+        fs::rename(&tmp_path, &path).or_else(|_| {
+            // Fallback in case another process briefly holds a handle on config.json
+            let _ = fs::remove_file(&tmp_path);
+            fs::write(&path, &json).map_err(|e| format!("Failed to write config: {e}"))
+        })
     }
 
     pub fn build_browser_args(&self) -> String {
@@ -457,10 +533,12 @@ impl AppConfig {
     }
 
     pub fn requires_restart(&self, other: &AppConfig) -> bool {
+        let proxy_changed =
+            (self.proxy.enabled || other.proxy.enabled) && self.proxy != other.proxy;
         self.ram_preset != other.ram_preset
             || self.disable_gpu != other.disable_gpu
             || self.custom_flags.trim() != other.custom_flags.trim()
-            || self.proxy != other.proxy
+            || proxy_changed
     }
 }
 
@@ -500,7 +578,51 @@ mod tests {
         b.show_overlay_badge = false;
         assert!(!a.requires_restart(&b));
 
+        // Editing host/port while proxy stays disabled must NOT require a restart
+        b.proxy.host = "192.168.1.10".to_string();
+        b.proxy.port = 9999;
+        assert!(!a.requires_restart(&b));
+
         b.proxy.enabled = true;
         assert!(a.requires_restart(&b));
+    }
+
+    #[test]
+    fn test_proxy_ipv6_custom_and_bypass_sanitization() {
+        // Bracketed IPv6 with explicit port
+        let mut p = ProxyConfig {
+            enabled: true,
+            proxy_type: ProxyType::Socks5,
+            host: "[::1]:10808".to_string(),
+            port: 1080,
+            bypass_list: "localhost; 127.0.0.1; <local>".to_string(),
+            custom_rule: String::new(),
+            resolve_dns_via_proxy: true,
+        };
+        assert_eq!(p.normalized_host_port(), Some(("[::1]".to_string(), 10808)));
+        let args = p.to_browser_args().join(" ");
+        assert!(args.contains("--proxy-server=socks5://[::1]:10808"));
+        assert!(args.contains("EXCLUDE ::1"));
+        assert!(args.contains("--proxy-bypass-list=localhost;127.0.0.1;<local>"));
+
+        // Bare IPv6 literal falls back to configured port
+        p.host = "::1".to_string();
+        assert_eq!(p.normalized_host_port(), Some(("[::1]".to_string(), 1080)));
+
+        // Custom remote SOCKS5 excludes the actual proxy host, not hardcoded 127.0.0.1
+        p.proxy_type = ProxyType::Custom;
+        p.custom_rule = "socks5://proxy.example.org:1080".to_string();
+        let custom_args = p.to_browser_args().join(" ");
+        assert!(custom_args.contains("--proxy-server=socks5://proxy.example.org:1080"));
+        assert!(custom_args.contains("EXCLUDE proxy.example.org"));
+        assert!(!custom_args.contains("EXCLUDE 127.0.0.1"));
+        assert_eq!(
+            p.target_host_port(),
+            Some(("proxy.example.org".to_string(), 1080))
+        );
+
+        // Chromium per-scheme custom rule
+        p.custom_rule = "http=10.0.0.2:8080;https=10.0.0.2:8443".to_string();
+        assert_eq!(p.target_host_port(), Some(("10.0.0.2".to_string(), 8080)));
     }
 }

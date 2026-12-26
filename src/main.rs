@@ -15,9 +15,10 @@ use config::{AppConfig, DiscordBranch};
 use muda::MenuEvent;
 use serde::Deserialize;
 use serde_json::json;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -67,8 +68,24 @@ enum UserEvent {
         before: memory::MemoryStats,
         after: memory::MemoryStats,
     },
+    ManualTrimDone {
+        before: memory::MemoryStats,
+        after: memory::MemoryStats,
+        notify_toast: bool,
+        push_to_settings: bool,
+    },
+    DeferredHiddenTick {
+        gen: u64,
+        eco_qos: bool,
+        should_trim: bool,
+    },
+    TrimFollowupTick {
+        restore_normal: bool,
+    },
     VerifyHidden,
     UnreadPings(bool),
+    RestoreNormalMemory,
+    ShowFromSecondInstance,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +119,8 @@ enum SettingsCmd {
         show_overlay_badge: bool,
         show_red_button: bool,
         custom_css: String,
+        #[serde(default)]
+        features: Option<config::FeatureFlags>,
     },
     ClearCache {
         full_reset: bool,
@@ -127,23 +146,31 @@ struct CliArgs {
     wait_pid: Option<u32>,
 }
 
-fn parse_cli_args() -> CliArgs {
+fn parse_cli_args_from<I, S>(args: I) -> CliArgs
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut out = CliArgs::default();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_ref() {
             "--minimized" => out.minimized = true,
             "--clear-cache" => out.clear_cache = true,
             "--reset-profile" => out.reset_profile = true,
             "--wait-pid" => {
-                if let Some(pid_str) = args.next() {
-                    out.wait_pid = pid_str.parse::<u32>().ok();
+                if let Some(pid_str) = iter.next() {
+                    out.wait_pid = pid_str.as_ref().parse::<u32>().ok();
                 }
             }
             _ => {}
         }
     }
     out
+}
+
+fn parse_cli_args() -> CliArgs {
+    parse_cli_args_from(std::env::args().skip(1))
 }
 
 #[cfg(windows)]
@@ -167,54 +194,129 @@ fn wait_for_pid_exit(pid: u32) {
 fn wait_for_pid_exit(_pid: u32) {}
 
 #[cfg(windows)]
-struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+struct SingleInstanceGuard {
+    mutex: windows_sys::Win32::Foundation::HANDLE,
+    wake_event: windows_sys::Win32::Foundation::HANDLE,
+    stopping: Arc<AtomicBool>,
+    listener: Option<std::thread::JoinHandle<()>>,
+}
 
 #[cfg(windows)]
 impl SingleInstanceGuard {
-    fn acquire() -> Option<Self> {
+    const MUTEX_NAME: &'static str = "Local\\Rustcord_SingleInstance_Mutex_v1";
+    const WAKE_EVENT_NAME: &'static str = "Local\\Rustcord_ShowWindow_Event_v1";
+
+    fn wide_name(s: &str) -> Vec<u16> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-        use windows_sys::Win32::System::Threading::CreateMutexW;
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
 
-        let name: Vec<u16> = OsStr::new("Local\\Rustcord_SingleInstance_Mutex_v1")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
+    fn signal_existing_instance() -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+
+        let name = Self::wide_name(Self::WAKE_EVENT_NAME);
         unsafe {
-            let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            if !ev.is_null() {
+                let ok = SetEvent(ev) != 0;
+                CloseHandle(ev);
+                return ok;
+            }
+        }
+        false
+    }
+
+    fn acquire() -> Option<Self> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW};
+
+        let mutex_name = Self::wide_name(Self::MUTEX_NAME);
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr());
             if handle.is_null() {
-                return Some(Self(std::ptr::null_mut()));
+                return Some(Self {
+                    mutex: std::ptr::null_mut(),
+                    wake_event: std::ptr::null_mut(),
+                    stopping: Arc::new(AtomicBool::new(false)),
+                    listener: None,
+                });
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
-                windows_sys::Win32::Foundation::CloseHandle(handle);
-                focus_existing_window();
+                CloseHandle(handle);
+                if !Self::signal_existing_instance() {
+                    focus_existing_window();
+                }
                 return None;
             }
-            Some(Self(handle))
+            let ev_name = Self::wide_name(Self::WAKE_EVENT_NAME);
+            let wake_event = CreateEventW(std::ptr::null(), 0, 0, ev_name.as_ptr());
+            Some(Self {
+                mutex: handle,
+                wake_event,
+                stopping: Arc::new(AtomicBool::new(false)),
+                listener: None,
+            })
+        }
+    }
+
+    fn start_wake_listener(&mut self, proxy: EventLoopProxy<UserEvent>) {
+        if self.wake_event.is_null() || self.listener.is_some() {
+            return;
+        }
+        let raw_handle = self.wake_event as usize;
+        let stopping = Arc::clone(&self.stopping);
+        let jh = std::thread::spawn(move || {
+            use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+            use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+
+            let handle = raw_handle as HANDLE;
+            loop {
+                let res = unsafe { WaitForSingleObject(handle, INFINITE) };
+                if stopping.load(Ordering::Acquire) || res != WAIT_OBJECT_0 {
+                    break;
+                }
+                if proxy.send_event(UserEvent::ShowFromSecondInstance).is_err() {
+                    break;
+                }
+            }
+        });
+        self.listener = Some(jh);
+    }
+
+    fn shutdown(&mut self, release_mutex: bool) {
+        self.stopping.store(true, Ordering::Release);
+        unsafe {
+            if !self.wake_event.is_null() {
+                let signaled = windows_sys::Win32::System::Threading::SetEvent(self.wake_event) != 0;
+                if let Some(jh) = self.listener.take() {
+                    if signaled {
+                        let _ = jh.join();
+                    }
+                }
+                windows_sys::Win32::Foundation::CloseHandle(self.wake_event);
+                self.wake_event = std::ptr::null_mut();
+            }
+            if !self.mutex.is_null() {
+                if release_mutex {
+                    let _ = windows_sys::Win32::System::Threading::ReleaseMutex(self.mutex);
+                }
+                windows_sys::Win32::Foundation::CloseHandle(self.mutex);
+                self.mutex = std::ptr::null_mut();
+            }
         }
     }
 
     fn release(mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-                self.0 = std::ptr::null_mut();
-            }
-        }
+        self.shutdown(true);
     }
 }
 
 #[cfg(windows)]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-                self.0 = std::ptr::null_mut();
-            }
-        }
+        self.shutdown(false);
     }
 }
 
@@ -253,13 +355,43 @@ impl SingleInstanceGuard {
     fn acquire() -> Option<Self> {
         Some(Self)
     }
+    fn start_wake_listener(&mut self, _proxy: EventLoopProxy<UserEvent>) {}
     fn release(self) {}
 }
 
+fn is_valid_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
 fn open_in_external_browser(url: &str) {
+    let url = url.trim();
+    if !is_valid_http_url(url) {
+        return;
+    }
     #[cfg(windows)]
     {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
     #[cfg(not(windows))]
     {
@@ -279,18 +411,29 @@ fn open_folder_in_explorer(path: &std::path::Path) {
     }
 }
 
-fn is_discord_internal_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("https://discord.com/")
-        || lower.starts_with("https://ptb.discord.com/")
-        || lower.starts_with("https://canary.discord.com/")
-        || lower.starts_with("https://discordapp.com/")
-        || lower == "about:blank"
+fn is_trusted_discord_origin(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    const ORIGINS: [&str; 4] = [
+        "https://discord.com",
+        "https://ptb.discord.com",
+        "https://canary.discord.com",
+        "https://discordapp.com",
+    ];
+    ORIGINS.iter().any(|origin| {
+        lower == *origin
+            || lower
+                .strip_prefix(origin)
+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
+    })
 }
 
-fn make_window_icon() -> Option<WindowIcon> {
-    let (rgba, w, h) = icon::generate_icon_rgba_sized(64);
-    WindowIcon::from_rgba(rgba, w, h).ok()
+fn is_trusted_ipc_origin(url: &str) -> bool {
+    is_trusted_discord_origin(url)
+        || url.trim().eq_ignore_ascii_case("chrome-error://chromewebdata/")
+}
+
+fn is_discord_internal_url(url: &str) -> bool {
+    is_trusted_discord_origin(url) || url.trim().eq_ignore_ascii_case("about:blank")
 }
 
 fn parse_resize_dir(s: &str) -> Option<ResizeDirection> {
@@ -398,22 +541,6 @@ fn force_show_window(window: &Window) {
     window.set_focus();
 }
 
-fn exit_cleanly(
-    cfg: &AppConfig,
-    main_window: &Window,
-    app_tray: &mut Option<AppTray>,
-    guard: &mut Option<SingleInstanceGuard>,
-) -> ! {
-    let _ = cfg.save();
-    force_hide_window(main_window);
-    // Drop tray icon explicitly before process exit so Windows removes it immediately
-    *app_tray = None;
-    if let Some(g) = guard.take() {
-        g.release();
-    }
-    std::process::exit(0);
-}
-
 fn spawn_restart(extra_args: &[&str], guard: &mut Option<SingleInstanceGuard>) {
     if let Some(g) = guard.take() {
         g.release();
@@ -428,140 +555,674 @@ fn spawn_restart(extra_args: &[&str], guard: &mut Option<SingleInstanceGuard>) {
     }
 }
 
+enum WorkerTask {
+    RamStats { push_to_settings: bool },
+    CacheStats(PathBuf),
+    BgAutoTrim,
+    ManualTrim {
+        apply_eco_qos: bool,
+        notify_toast: bool,
+        push_to_settings: bool,
+    },
+    DeferredHidden {
+        gen: u64,
+        eco_qos: bool,
+        should_trim: bool,
+    },
+    TrimFollowup {
+        restore_normal: bool,
+    },
+}
+
+#[derive(Clone)]
+struct BackgroundWorker {
+    tx: mpsc::Sender<WorkerTask>,
+}
+
+impl BackgroundWorker {
+    fn start(proxy: EventLoopProxy<UserEvent>) -> Self {
+        let (tx, rx) = mpsc::channel::<WorkerTask>();
+        std::thread::spawn(move || {
+            while let Ok(task) = rx.recv() {
+                match task {
+                    WorkerTask::RamStats { push_to_settings } => {
+                        let stats = memory::get_memory_stats(push_to_settings);
+                        RAM_STATS_IN_FLIGHT.store(false, Ordering::Release);
+                        let _ = proxy.send_event(UserEvent::RamStatsReady {
+                            stats,
+                            push_to_settings,
+                        });
+                    }
+                    WorkerTask::CacheStats(dir) => {
+                        let stats = cache::get_cache_stats(&dir);
+                        CACHE_STATS_IN_FLIGHT.store(false, Ordering::Release);
+                        let _ = proxy.send_event(UserEvent::CacheStatsReady(stats));
+                    }
+                    WorkerTask::BgAutoTrim => {
+                        let (before, after) = memory::trim_process_tree();
+                        BG_TRIM_IN_FLIGHT.store(false, Ordering::Release);
+                        let _ = proxy.send_event(UserEvent::BgAutoTrimDone { before, after });
+                    }
+                    WorkerTask::ManualTrim {
+                        apply_eco_qos,
+                        notify_toast,
+                        push_to_settings,
+                    } => {
+                        if apply_eco_qos {
+                            memory::set_background_efficiency(true);
+                        }
+                        let (before, after) = memory::trim_process_tree();
+                        MANUAL_TRIM_IN_FLIGHT.store(false, Ordering::Release);
+                        let _ = proxy.send_event(UserEvent::ManualTrimDone {
+                            before,
+                            after,
+                            notify_toast,
+                            push_to_settings,
+                        });
+                    }
+                    WorkerTask::DeferredHidden {
+                        gen,
+                        eco_qos,
+                        should_trim,
+                    } => {
+                        memory::apply_deferred_hidden(gen, eco_qos, should_trim);
+                    }
+                    WorkerTask::TrimFollowup { restore_normal } => {
+                        memory::empty_working_sets_now();
+                        if restore_normal {
+                            let _ = proxy.send_event(UserEvent::RestoreNormalMemory);
+                        }
+                    }
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    fn request_ram_stats(&self, push_to_settings: bool) {
+        if RAM_STATS_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self
+            .tx
+            .send(WorkerTask::RamStats { push_to_settings })
+            .is_err()
+        {
+            RAM_STATS_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+
+    fn request_cache_stats(&self, webview_dir: &std::path::Path) {
+        if CACHE_STATS_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self
+            .tx
+            .send(WorkerTask::CacheStats(webview_dir.to_path_buf()))
+            .is_err()
+        {
+            CACHE_STATS_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+
+    fn request_bg_auto_trim(&self) {
+        if BG_TRIM_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.tx.send(WorkerTask::BgAutoTrim).is_err() {
+            BG_TRIM_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+
+    fn request_manual_trim(
+        &self,
+        apply_eco_qos: bool,
+        notify_toast: bool,
+        push_to_settings: bool,
+    ) {
+        if MANUAL_TRIM_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self
+            .tx
+            .send(WorkerTask::ManualTrim {
+                apply_eco_qos,
+                notify_toast,
+                push_to_settings,
+            })
+            .is_err()
+        {
+            MANUAL_TRIM_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+
+    fn request_deferred_hidden(&self, gen: u64, eco_qos: bool, should_trim: bool) {
+        let _ = self.tx.send(WorkerTask::DeferredHidden {
+            gen,
+            eco_qos,
+            should_trim,
+        });
+    }
+
+    fn request_trim_followup(&self, restore_normal: bool) {
+        let _ = self.tx.send(WorkerTask::TrimFollowup { restore_normal });
+    }
+}
+
+struct SchedulerState {
+    generation: u64,
+    hidden: bool,
+    focused: bool,
+    settings_open: bool,
+    trim_on_blur: bool,
+    show_ram_in_title: bool,
+    auto_trim_sec: u64,
+    verify_deadlines: [Option<Instant>; 2],
+    hidden_defer: Option<(Instant, u64, bool, bool)>,
+    trim_followup: Option<(Instant, bool)>,
+}
+
+#[derive(Clone)]
+struct SchedulerHandle {
+    inner: Arc<(Mutex<SchedulerState>, Condvar)>,
+}
+
+impl SchedulerHandle {
+    fn start(initial: SchedulerState, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let inner = Arc::new((Mutex::new(initial), Condvar::new()));
+        let bg = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            let mut last_trim = Instant::now();
+            let mut last_title_tick = Instant::now();
+            let mut blur_since: Option<Instant> = None;
+            let mut blur_trimmed = false;
+
+            loop {
+                let mut events_to_send: Vec<UserEvent> = Vec::new();
+                let (lock, cvar) = &*bg;
+                let (wait_dur, gen_before) = {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    let mut next_wait = Duration::from_secs(60);
+
+                    // 1. Verify-hidden watchdog deadlines (replaces spawning a thread per hide)
+                    for slot in &mut st.verify_deadlines {
+                        if let Some(deadline) = *slot {
+                            if now >= deadline {
+                                *slot = None;
+                                events_to_send.push(UserEvent::VerifyHidden);
+                            } else {
+                                next_wait = next_wait.min(deadline.saturating_duration_since(now));
+                            }
+                        }
+                    }
+
+                    // 1b. Deferred hidden EcoQoS + trim (280ms after hiding to tray)
+                    if let Some((deadline, gen, eco_qos, should_trim)) = st.hidden_defer {
+                        if now >= deadline {
+                            st.hidden_defer = None;
+                            events_to_send.push(UserEvent::DeferredHiddenTick {
+                                gen,
+                                eco_qos,
+                                should_trim,
+                            });
+                        } else {
+                            next_wait = next_wait.min(deadline.saturating_duration_since(now));
+                        }
+                    }
+
+                    // 1c. Follow-up working-set flush (450ms after manual/blur trim)
+                    if let Some((deadline, restore_normal)) = st.trim_followup {
+                        if now >= deadline {
+                            st.trim_followup = None;
+                            events_to_send.push(UserEvent::TrimFollowupTick { restore_normal });
+                        } else {
+                            next_wait = next_wait.min(deadline.saturating_duration_since(now));
+                        }
+                    }
+
+                    // 2. Titlebar/tray RAM telemetry (skip when settings modal is open & polling every 2s)
+                    if !(st.settings_open && !st.hidden) {
+                        let title_interval = Duration::from_secs(if st.hidden {
+                            15
+                        } else if st.show_ram_in_title {
+                            3
+                        } else {
+                            10
+                        });
+                        let elapsed = now.saturating_duration_since(last_title_tick);
+                        if elapsed >= title_interval {
+                            last_title_tick = now;
+                            events_to_send.push(UserEvent::TitleRamTick);
+                            next_wait = next_wait.min(title_interval);
+                        } else {
+                            next_wait = next_wait.min(title_interval - elapsed);
+                        }
+                    }
+
+                    // 3. Auto-trim 10s after losing focus (e.g. user alt-tabbed to a game)
+                    if !st.hidden && !st.focused && st.trim_on_blur {
+                        let started = *blur_since.get_or_insert(now);
+                        if !blur_trimmed {
+                            let blur_target = Duration::from_secs(10);
+                            let elapsed = now.saturating_duration_since(started);
+                            if elapsed >= blur_target {
+                                blur_trimmed = true;
+                                events_to_send.push(UserEvent::BlurTrimTick);
+                            } else {
+                                next_wait = next_wait.min(blur_target - elapsed);
+                            }
+                        }
+                    } else {
+                        blur_since = None;
+                        blur_trimmed = false;
+                    }
+
+                    // 4. Periodic working-set auto-trim
+                    if st.auto_trim_sec > 0 {
+                        let trim_interval = Duration::from_secs(st.auto_trim_sec);
+                        let elapsed = now.saturating_duration_since(last_trim);
+                        if elapsed >= trim_interval {
+                            last_trim = now;
+                            events_to_send.push(UserEvent::AutoTrimTick);
+                            next_wait = next_wait.min(trim_interval);
+                        } else {
+                            next_wait = next_wait.min(trim_interval - elapsed);
+                        }
+                    }
+
+                    if events_to_send.is_empty() {
+                        // Sleep atomically under the same lock — zero lost-wakeup window
+                        let _ = cvar.wait_timeout(st, next_wait);
+                        continue;
+                    }
+                    (next_wait, st.generation)
+                };
+
+                for ev in events_to_send {
+                    if proxy.send_event(ev).is_err() {
+                        return;
+                    }
+                }
+
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation == gen_before {
+                    let _ = cvar.wait_timeout(guard, wait_dur);
+                }
+            }
+        });
+        Self { inner }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut SchedulerState)) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut st);
+        st.generation = st.generation.wrapping_add(1);
+        cvar.notify_one();
+    }
+
+    fn schedule_verify_hidden(&self) {
+        let now = Instant::now();
+        self.update(|st| {
+            st.verify_deadlines = [
+                Some(now + Duration::from_millis(60)),
+                Some(now + Duration::from_millis(220)),
+            ];
+        });
+    }
+
+    fn schedule_hidden_defer(&self, gen: u64, eco_qos: bool, should_trim: bool) {
+        if !eco_qos && !should_trim {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(280);
+        self.update(|st| {
+            st.hidden_defer = Some((deadline, gen, eco_qos, should_trim));
+        });
+    }
+
+    fn schedule_trim_followup(&self, restore_normal: bool) {
+        let deadline = Instant::now() + Duration::from_millis(450);
+        self.update(|st| {
+            let keep_restore = restore_normal
+                || st.trim_followup.is_some_and(|(_, prev_restore)| prev_restore);
+            st.trim_followup = Some((deadline, keep_restore));
+        });
+    }
+}
+
 static RAM_STATS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static CACHE_STATS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static BG_TRIM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static MANUAL_TRIM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-fn spawn_ram_stats(proxy: &EventLoopProxy<UserEvent>, push_to_settings: bool) {
-    if RAM_STATS_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let p = proxy.clone();
-    std::thread::spawn(move || {
-        let stats = memory::get_memory_stats();
-        RAM_STATS_IN_FLIGHT.store(false, Ordering::Release);
-        let _ = p.send_event(UserEvent::RamStatsReady {
-            stats,
-            push_to_settings,
-        });
-    });
-}
-
-fn spawn_cache_stats(proxy: &EventLoopProxy<UserEvent>, webview_dir: &std::path::Path) {
-    if CACHE_STATS_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let p = proxy.clone();
-    let dir = webview_dir.to_path_buf();
-    std::thread::spawn(move || {
-        let stats = cache::get_cache_stats(&dir);
-        CACHE_STATS_IN_FLIGHT.store(false, Ordering::Release);
-        let _ = p.send_event(UserEvent::CacheStatsReady(stats));
-    });
-}
-
-fn build_settings_init_payload(
-    cfg: &AppConfig,
-    startup_cfg: &AppConfig,
-    effective_args: &str,
-    last_ram: Option<&memory::MemoryStats>,
-) -> serde_json::Value {
-    let files = particles::list_texture_names();
-    json!({
-        "type": "init",
-        "config": cfg,
-        "startup_config": startup_cfg,
-        "themes": themes::builtin_themes(),
-        "ram": last_ram,
-        "cache": serde_json::Value::Null,
-        "autostart_actual": cfg.autostart,
-        "effective_args": effective_args,
-        "themes_dir": AppConfig::themes_dir().display().to_string(),
-        "particles_dir": particles::particles_dir().display().to_string(),
-        "particle_files": files,
-    })
-}
-
-fn send_to_settings(main_webview: &WebView, payload: &serde_json::Value) {
-    if let Some(script) = settings_ui::build_settings_message_script(payload) {
-        let _ = main_webview.evaluate_script(&script);
-    }
-}
-
-fn close_settings_overlay(main_webview: &WebView, settings_open: &mut bool) {
-    if *settings_open {
-        *settings_open = false;
-        let _ = main_webview.evaluate_script(&settings_ui::build_close_settings_script(false));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn update_window_and_tray_ram(
-    window: &Window,
-    webview: &WebView,
-    tray: Option<&AppTray>,
-    cfg: &AppConfig,
-    ram_bytes: u64,
-    game_mode: bool,
+struct AppState {
+    window: Window,
+    webview: WebView,
+    tray: Option<AppTray>,
+    guard: Option<SingleInstanceGuard>,
+    cfg: AppConfig,
+    startup_cfg: AppConfig,
+    webview_dir: PathBuf,
+    proxy: EventLoopProxy<UserEvent>,
+    worker: BackgroundWorker,
+    scheduler: SchedulerHandle,
     is_hidden: bool,
-    last_meta: &mut String,
-) {
-    let mb = (ram_bytes as f64) / (1024.0 * 1024.0);
-    if let Some(t) = tray {
-        t.set_tooltip_with_ram(cfg.branch, Some(mb), game_mode);
-    }
-    // Never touch window title or run JS in WebView2 while hidden in tray / Game Mode / Hibernate
-    if is_hidden {
-        return;
-    }
-    let meta = if cfg.show_ram_in_title {
-        format!("• {} • {:.0} МБ ОЗУ", cfg.branch.label(), mb)
-    } else {
-        format!("• {}", cfg.branch.label())
-    };
-    if meta == *last_meta {
-        return;
-    }
-    *last_meta = meta.clone();
+    is_focused: bool,
+    in_game_mode: bool,
+    hidden_since: Option<Instant>,
+    settings_open: bool,
+    last_title_meta: String,
+    last_ram_stats: Option<memory::MemoryStats>,
+    current_effective_args: String,
+    particles_loaded: bool,
+    particle_urls_json: String,
+}
 
-    if cfg.show_ram_in_title {
-        window.set_title(&format!(
-            "Rustcord • {} • {:.0} МБ ОЗУ",
-            cfg.branch.label(),
-            mb
-        ));
-    } else {
-        window.set_title(MAIN_WINDOW_TITLE);
+impl AppState {
+    fn exit_cleanly(&mut self) -> ! {
+        let _ = self.cfg.save();
+        force_hide_window(&self.window);
+        // Close WebView2 controller explicitly so msedgewebview2.exe releases profile/cache locks
+        memory::close_webview_cleanly(&self.webview);
+        // Drop tray icon explicitly before process exit so Windows removes it immediately
+        self.tray = None;
+        if let Some(g) = self.guard.take() {
+            g.release();
+        }
+        std::process::exit(0);
     }
-    let _ = webview.evaluate_script(&themes::build_title_meta_script(&meta));
+
+    fn restart_and_exit(&mut self, extra_args: &[&str]) -> ! {
+        let _ = self.cfg.save();
+        spawn_restart(extra_args, &mut self.guard);
+        self.exit_cleanly()
+    }
+
+    fn set_settings_open(&mut self, open: bool) {
+        self.settings_open = open;
+        self.scheduler.update(|st| st.settings_open = open);
+    }
+
+    fn close_settings_overlay(&mut self) {
+        if self.settings_open {
+            self.set_settings_open(false);
+            let _ = self
+                .webview
+                .evaluate_script(&settings_ui::build_close_settings_script(false));
+        }
+    }
+
+    fn build_settings_init_payload(&mut self) -> serde_json::Value {
+        let files = particles::list_texture_names();
+        let autostart_actual = autostart::is_enabled();
+        self.cfg.autostart = autostart_actual;
+        json!({
+            "type": "init",
+            "config": &self.cfg,
+            "startup_config": &self.startup_cfg,
+            "themes": themes::builtin_themes(),
+            "ram": self.last_ram_stats.as_ref(),
+            "cache": serde_json::Value::Null,
+            "autostart_actual": autostart_actual,
+            "effective_args": &self.current_effective_args,
+            "themes_dir": AppConfig::themes_dir().display().to_string(),
+            "particles_dir": particles::particles_dir().display().to_string(),
+            "particle_files": files,
+        })
+    }
+
+    fn send_to_settings(&self, payload: &serde_json::Value) {
+        if let Some(script) = settings_ui::build_settings_message_script(payload) {
+            let _ = self.webview.evaluate_script(&script);
+        }
+    }
+
+    fn update_window_and_tray_ram(&mut self, ram_bytes: u64) {
+        let mb = (ram_bytes as f64) / (1024.0 * 1024.0);
+        if let Some(ref t) = self.tray {
+            t.set_tooltip_with_ram(self.cfg.branch, Some(mb), self.in_game_mode);
+        }
+        // Never touch window title or run JS in WebView2 while hidden in tray / Game Mode / Hibernate
+        if self.is_hidden {
+            return;
+        }
+        let meta = if self.cfg.show_ram_in_title {
+            format!("• {} • {:.0} МБ ОЗУ", self.cfg.branch.label(), mb)
+        } else {
+            format!("• {}", self.cfg.branch.label())
+        };
+        if meta == self.last_title_meta {
+            return;
+        }
+        self.last_title_meta = meta.clone();
+
+        if self.cfg.show_ram_in_title {
+            self.window.set_title(&format!(
+                "Rustcord • {} • {:.0} МБ ОЗУ",
+                self.cfg.branch.label(),
+                mb
+            ));
+        } else {
+            self.window.set_title(MAIN_WINDOW_TITLE);
+        }
+        let _ = self
+            .webview
+            .evaluate_script(&themes::build_title_meta_script(&meta));
+    }
+
+    fn sync_lazy_particles(&mut self) -> bool {
+        if self.cfg.show_red_button && !self.particles_loaded {
+            let (urls_json, _) = particles::load_textures_json();
+            self.particle_urls_json = urls_json;
+            self.particles_loaded = true;
+            true
+        } else if !self.cfg.show_red_button && self.particles_loaded {
+            self.particle_urls_json = "[]".to_string();
+            self.particles_loaded = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_live_ui(&mut self, include_loaded_particles: bool) {
+        let send_particles = if include_loaded_particles {
+            self.particles_loaded
+        } else {
+            self.sync_lazy_particles()
+        };
+        let particles_arg = send_particles.then_some(self.particle_urls_json.as_str());
+        let css = themes::build_combined_css(&self.cfg);
+        let features_json =
+            serde_json::to_string(&self.cfg.features).unwrap_or_else(|_| "{}".to_string());
+        let script = themes::build_live_update_script(
+            &css,
+            self.cfg.aggressive_dom_cleaner,
+            self.cfg.show_overlay_badge,
+            self.cfg.show_red_button,
+            self.cfg.reduce_motion,
+            self.cfg.always_on_top,
+            particles_arg,
+            &features_json,
+        );
+        let _ = self.webview.evaluate_script(&script);
+    }
+
+    fn show_from_hidden(&mut self) {
+        self.hidden_since = None;
+        self.in_game_mode = false;
+        self.is_hidden = false;
+        self.is_focused = true;
+        self.scheduler.update(|st| {
+            st.hidden = false;
+            st.focused = true;
+            st.hidden_defer = None;
+        });
+        memory::apply_visible_state(
+            &self.webview,
+            self.cfg.tray_memory_mode,
+            self.cfg.eco_qos_in_background,
+        );
+        force_show_window(&self.window);
+        self.last_title_meta.clear();
+        self.worker.request_ram_stats(false);
+    }
+
+    /// Unified, race-free hide-to-tray routine:
+    /// 1. Runs JS cleanup BEFORE hiding WebView2
+    /// 2. Synchronously hides the parent Win32 HWND (ShowWindow + SetWindowPos)
+    /// 3. Hides WebView2 and schedules background EcoQoS/trim (never blocking the Win32 message pump)
+    /// 4. Schedules a 60ms + 220ms visibility watchdog via scheduler (zero extra thread spawn).
+    fn hide_to_tray(&mut self, mode: config::TrayMemoryMode, eco_qos: bool, game_mode: bool) {
+        self.close_settings_overlay();
+        if mode != config::TrayMemoryMode::KeepActive {
+            let _ = self.webview.evaluate_script(
+                "if (window.__rustcordOptimizeRam) window.__rustcordOptimizeRam(true);",
+            );
+        }
+
+        self.hidden_since = Some(Instant::now());
+        self.is_hidden = true;
+        self.is_focused = false;
+        self.in_game_mode = game_mode;
+        self.scheduler.update(|st| {
+            st.hidden = true;
+            st.focused = false;
+            st.settings_open = false;
+        });
+
+        force_hide_window(&self.window);
+        let gen = memory::apply_hidden_state(&self.webview, mode);
+        let should_trim = mode != config::TrayMemoryMode::KeepActive;
+        self.scheduler.schedule_hidden_defer(gen, eco_qos, should_trim);
+
+        if let Some(ref t) = self.tray {
+            t.set_tooltip_with_ram(self.cfg.branch, None, game_mode);
+        }
+
+        self.scheduler.schedule_verify_hidden();
+    }
+
+    fn enter_game_mode(&mut self) {
+        self.hide_to_tray(config::TrayMemoryMode::LowMemory, true, true);
+    }
+
+    /// Returns `true` if the application should exit completely.
+    fn handle_close(&mut self) -> bool {
+        if self.cfg.auto_game_mode_on_close && self.tray.is_some() {
+            self.enter_game_mode();
+            false
+        } else if self.cfg.minimize_to_tray && self.tray.is_some() {
+            self.hide_to_tray(
+                self.cfg.tray_memory_mode,
+                self.cfg.eco_qos_in_background,
+                false,
+            );
+            false
+        } else {
+            let _ = self.cfg.save();
+            true
+        }
+    }
+
+    fn toggle_window(&mut self) {
+        if self.is_hidden || !self.is_focused {
+            self.show_from_hidden();
+        } else if self.cfg.auto_game_mode_on_close {
+            self.enter_game_mode();
+        } else {
+            self.hide_to_tray(
+                self.cfg.tray_memory_mode,
+                self.cfg.eco_qos_in_background,
+                false,
+            );
+        }
+    }
+
+    fn trigger_async_trim(
+        &self,
+        apply_eco_qos: bool,
+        notify_toast: bool,
+        push_to_settings: bool,
+        restore_normal_after: bool,
+    ) {
+        memory::prepare_webview_for_trim(&self.webview);
+        self.worker
+            .request_manual_trim(apply_eco_qos, notify_toast, push_to_settings);
+        self.scheduler.schedule_trim_followup(restore_normal_after);
+    }
+
+    fn run_turbo_trim(&mut self) {
+        let visible = !self.is_hidden;
+        self.trigger_async_trim(false, visible, self.settings_open, visible);
+    }
+
+    fn switch_branch(&mut self, branch: DiscordBranch) {
+        self.cfg.branch = branch;
+        let _ = self.cfg.save();
+        self.set_settings_open(false);
+        self.last_title_meta.clear();
+        if let Some(ref t) = self.tray {
+            t.set_branch(branch);
+        }
+        if let Some(ws) = self
+            .last_ram_stats
+            .as_ref()
+            .map(|s| s.total_working_set_bytes)
+        {
+            self.update_window_and_tray_ram(ws);
+        }
+        self.worker.request_ram_stats(false);
+        let _ = self.webview.load_url(branch.url());
+    }
+
+    fn open_or_toggle_settings(&mut self, allow_toggle_close: bool) {
+        let was_hidden = self.is_hidden;
+        if was_hidden {
+            self.hidden_since = None;
+            self.in_game_mode = false;
+            self.is_hidden = false;
+            self.is_focused = true;
+            self.scheduler.update(|st| {
+                st.hidden = false;
+                st.focused = true;
+                st.hidden_defer = None;
+            });
+            memory::apply_visible_state(
+                &self.webview,
+                self.cfg.tray_memory_mode,
+                self.cfg.eco_qos_in_background,
+            );
+            force_show_window(&self.window);
+        } else {
+            self.window.set_minimized(false);
+            self.window.set_focus();
+        }
+
+        if self.settings_open && allow_toggle_close && !was_hidden {
+            self.close_settings_overlay();
+            return;
+        }
+
+        themes::invalidate_external_themes_cache();
+        let payload = self.build_settings_init_payload();
+        let script = settings_ui::build_open_settings_script(&payload);
+        let _ = self.webview.evaluate_script(&script);
+        self.set_settings_open(true);
+
+        // Fetch fresh RAM & disk cache stats asynchronously without delaying modal open
+        self.worker.request_ram_stats(true);
+        self.worker.request_cache_stats(&self.webview_dir);
+    }
 }
 
 fn spawn_proxy_test(proxy_cfg: config::ProxyConfig, event_proxy: EventLoopProxy<UserEvent>) {
     std::thread::spawn(move || {
         use std::net::{TcpStream, ToSocketAddrs};
 
-        let target = match proxy_cfg.proxy_type {
-            config::ProxyType::Custom => {
-                let mut rule = proxy_cfg.custom_rule.trim().to_string();
-                for pfx in ["socks5://", "socks4://", "http://", "https://"] {
-                    if rule.to_ascii_lowercase().starts_with(pfx) {
-                        rule = rule[pfx.len()..].to_string();
-                        break;
-                    }
-                }
-                if let Some((before, _)) = rule.split_once('/') {
-                    rule = before.to_string();
-                }
-                if let Some((h, p)) = rule.rsplit_once(':') {
-                    p.trim().parse::<u16>().ok().map(|port| (h.trim().to_string(), port))
-                } else {
-                    None
-                }
-            }
-            _ => proxy_cfg.normalized_host_port(),
-        };
-
-        let Some((host, port)) = target else {
+        let Some((host, port)) = proxy_cfg.target_host_port() else {
             let _ = event_proxy.send_event(UserEvent::ProxyTestResult {
                 ok: false,
                 message: "Укажите корректный хост и порт прокси (например 127.0.0.1 и 1080)."
@@ -624,8 +1285,8 @@ fn main() {
     let start_hidden = cli.minimized || cfg.start_minimized;
     let effective_args = cfg.build_browser_args();
     // Lazy-load particle textures only when the Red Button is actually enabled
-    let mut particles_loaded = cfg.show_red_button;
-    let mut particle_urls_json = if cfg.show_red_button {
+    let particles_loaded = cfg.show_red_button;
+    let particle_urls_json = if cfg.show_red_button {
         particles::load_textures_json().0
     } else {
         "[]".to_string()
@@ -652,6 +1313,10 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    if let Some(ref mut g) = instance_guard {
+        g.start_wake_listener(proxy.clone());
+    }
+
     let proxy_tray = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |ev| {
         let _ = proxy_tray.send_event(UserEvent::TrayEvent(ev));
@@ -661,7 +1326,9 @@ fn main() {
         let _ = proxy_menu.send_event(UserEvent::MenuEvent(ev));
     }));
 
-    let mut app_tray = AppTray::new(cfg.branch).ok();
+    let (icon64_rgba, icon64_w, icon64_h) = icon::generate_icon_rgba_sized(64);
+    let app_tray = AppTray::new(cfg.branch, &icon64_rgba).ok();
+    let window_icon = WindowIcon::from_rgba(icon64_rgba, icon64_w, icon64_h).ok();
 
     let main_window = WindowBuilder::new()
         .with_title(MAIN_WINDOW_TITLE)
@@ -674,7 +1341,7 @@ fn main() {
         ))
         .with_min_inner_size(LogicalSize::new(640.0, 440.0))
         .with_visible(!start_hidden)
-        .with_window_icon(make_window_icon())
+        .with_window_icon(window_icon)
         .build(&event_loop)
         .expect("Failed to create main Rustcord window");
     apply_windows_rounded_corners(&main_window);
@@ -697,6 +1364,10 @@ fn main() {
             }
         })
         .with_ipc_handler(move |req| {
+            let origin = req.uri().to_string();
+            if !is_trusted_ipc_origin(&origin) {
+                return;
+            }
             let body = req.body().as_str();
             if body.starts_with('{') {
                 let _ = proxy_ipc.send_event(UserEvent::SettingsIpc(body.to_string()));
@@ -739,7 +1410,7 @@ fn main() {
                             let _ = proxy_ipc.send_event(UserEvent::MainWinResize(dir));
                         }
                     } else if let Some(url) = other.strip_prefix("open_url:") {
-                        if url.starts_with("https://") || url.starts_with("http://") {
+                        if is_trusted_discord_origin(&origin) {
                             open_in_external_browser(url);
                         }
                     }
@@ -750,7 +1421,9 @@ fn main() {
             if is_discord_internal_url(&url) {
                 true
             } else {
-                open_in_external_browser(&url);
+                if is_valid_http_url(&url) {
+                    open_in_external_browser(&url);
+                }
                 false
             }
         });
@@ -766,84 +1439,58 @@ fn main() {
         .build(&main_window)
         .expect("Failed to initialize WebView2");
 
-    memory::apply_startup_memory_policy(&main_webview, cfg.ram_preset);
+    memory::apply_startup_memory_policy(&main_webview);
 
-    let is_hidden = Arc::new(AtomicBool::new(start_hidden));
-    let is_focused = Arc::new(AtomicBool::new(!start_hidden));
-    let in_game_mode = Arc::new(AtomicBool::new(false));
-    let trim_on_blur = Arc::new(AtomicBool::new(cfg.trim_on_blur));
-    let show_ram_title_flag = Arc::new(AtomicBool::new(cfg.show_ram_in_title));
-    let auto_trim_secs = Arc::new(AtomicU64::new(cfg.auto_trim_interval_sec));
+    let worker = BackgroundWorker::start(proxy.clone());
+    let scheduler = SchedulerHandle::start(
+        SchedulerState {
+            generation: 0,
+            hidden: start_hidden,
+            focused: !start_hidden,
+            settings_open: false,
+            trim_on_blur: cfg.trim_on_blur,
+            show_ram_in_title: cfg.show_ram_in_title,
+            auto_trim_sec: cfg.auto_trim_interval_sec,
+            verify_deadlines: [None, None],
+            hidden_defer: None,
+            trim_followup: None,
+        },
+        proxy.clone(),
+    );
 
     if start_hidden {
-        memory::apply_hidden_state(&main_webview, cfg.tray_memory_mode, cfg.eco_qos_in_background);
+        let gen = memory::apply_hidden_state(&main_webview, cfg.tray_memory_mode);
+        let should_trim = cfg.tray_memory_mode != config::TrayMemoryMode::KeepActive;
+        scheduler.schedule_hidden_defer(gen, cfg.eco_qos_in_background, should_trim);
     }
 
-    // Single lightweight background scheduler for:
-    // 1. Live titlebar/tray RAM telemetry (3s visible with title RAM, 10s visible without, 15s tray-only when hidden)
-    // 2. Blur-idle trim (10s after losing window focus)
-    // 3. Periodic working-set auto-trim
-    {
-        let proxy_bg = proxy.clone();
-        let hidden_flag = Arc::clone(&is_hidden);
-        let focused_flag = Arc::clone(&is_focused);
-        let blur_enabled = Arc::clone(&trim_on_blur);
-        let title_ram_enabled = Arc::clone(&show_ram_title_flag);
-        let interval_atomic = Arc::clone(&auto_trim_secs);
-
-        std::thread::spawn(move || {
-            let mut last_trim = Instant::now();
-            let mut last_title_tick = Instant::now();
-            let mut blur_since: Option<Instant> = None;
-            let mut blur_trimmed = false;
-
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
-
-                let hidden = hidden_flag.load(Ordering::Relaxed);
-                let focused = focused_flag.load(Ordering::Relaxed);
-
-                // Avoid waking WebView2 in tray: when hidden, refresh only tray tooltip every 15s
-                let title_interval_sec = if hidden {
-                    15
-                } else if title_ram_enabled.load(Ordering::Relaxed) {
-                    3
-                } else {
-                    10
-                };
-                if last_title_tick.elapsed() >= Duration::from_secs(title_interval_sec) {
-                    last_title_tick = Instant::now();
-                    let _ = proxy_bg.send_event(UserEvent::TitleRamTick);
-                }
-
-                // Auto-trim after 10s unfocused (e.g. user alt-tabbed to a game)
-                if !hidden && !focused && blur_enabled.load(Ordering::Relaxed) {
-                    let started = blur_since.get_or_insert_with(Instant::now);
-                    if !blur_trimmed && started.elapsed() >= Duration::from_secs(10) {
-                        blur_trimmed = true;
-                        let _ = proxy_bg.send_event(UserEvent::BlurTrimTick);
-                    }
-                } else {
-                    blur_since = None;
-                    blur_trimmed = false;
-                }
-
-                // Periodic working-set auto-trim (works both when visible AND when hidden in tray)
-                let interval = interval_atomic.load(Ordering::Relaxed);
-                if interval > 0 && last_trim.elapsed() >= Duration::from_secs(interval) {
-                    last_trim = Instant::now();
-                    let _ = proxy_bg.send_event(UserEvent::AutoTrimTick);
-                }
-            }
-        });
-    }
-
-    let mut settings_open = false;
-    let mut last_title_meta = String::new();
-    let mut last_ram_stats: Option<memory::MemoryStats> = None;
-    let mut hidden_since: Option<Instant> = if start_hidden { Some(Instant::now()) } else { None };
     let startup_cfg = cfg.clone();
-    let mut current_effective_args = effective_args;
+    let mut app = AppState {
+        window: main_window,
+        webview: main_webview,
+        tray: app_tray,
+        guard: instance_guard,
+        cfg,
+        startup_cfg,
+        webview_dir,
+        proxy,
+        worker,
+        scheduler,
+        is_hidden: start_hidden,
+        is_focused: !start_hidden,
+        in_game_mode: false,
+        hidden_since: if start_hidden {
+            Some(Instant::now())
+        } else {
+            None
+        },
+        settings_open: false,
+        last_title_meta: String::new(),
+        last_ram_stats: None,
+        current_effective_args: effective_args,
+        particles_loaded,
+        particle_urls_json,
+    };
 
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -857,71 +1504,66 @@ fn main() {
                 if window_id == main_window_id {
                     match win_event {
                         WindowEvent::CloseRequested => {
-                            if handle_main_window_close(
-                                &main_window,
-                                &main_webview,
-                                &mut settings_open,
-                                &cfg,
-                                &is_hidden,
-                                &is_focused,
-                                &in_game_mode,
-                                &mut hidden_since,
-                                &proxy,
-                                app_tray.as_ref(),
-                            ) {
-                                exit_cleanly(
-                                    &cfg,
-                                    &main_window,
-                                    &mut app_tray,
-                                    &mut instance_guard,
-                                );
+                            if app.handle_close() {
+                                app.exit_cleanly();
                             }
                         }
                         WindowEvent::Focused(focused) => {
-                            if focused && is_hidden.load(Ordering::Relaxed) {
+                            if focused && app.is_hidden {
                                 // Guard against stale WM_SETFOCUS from the close button click racing SW_HIDE
-                                if let Some(ts) = hidden_since {
+                                if let Some(ts) = app.hidden_since {
                                     if ts.elapsed() < Duration::from_millis(450) {
-                                        force_hide_window(&main_window);
-                                        is_focused.store(false, Ordering::Relaxed);
+                                        force_hide_window(&app.window);
+                                        app.is_focused = false;
+                                        app.scheduler.update(|st| {
+                                            st.hidden = true;
+                                            st.focused = false;
+                                        });
                                         return;
                                     }
                                 }
-                                hidden_since = None;
-                                is_hidden.store(false, Ordering::Relaxed);
-                                is_focused.store(true, Ordering::Relaxed);
-                                in_game_mode.store(false, Ordering::Relaxed);
+                                app.hidden_since = None;
+                                app.is_hidden = false;
+                                app.is_focused = true;
+                                app.in_game_mode = false;
+                                app.scheduler.update(|st| {
+                                    st.hidden = false;
+                                    st.focused = true;
+                                    st.hidden_defer = None;
+                                });
                                 memory::apply_visible_state(
-                                    &main_webview,
-                                    cfg.tray_memory_mode,
-                                    cfg.ram_preset,
-                                    cfg.eco_qos_in_background,
+                                    &app.webview,
+                                    app.cfg.tray_memory_mode,
+                                    app.cfg.eco_qos_in_background,
                                 );
                                 return;
                             }
-                            is_focused.store(focused, Ordering::Relaxed);
+                            app.is_focused = focused;
+                            app.scheduler.update(|st| st.focused = focused);
                             if focused {
-                                in_game_mode.store(false, Ordering::Relaxed);
-                                if cfg.eco_qos_in_background {
+                                app.in_game_mode = false;
+                                if app.cfg.eco_qos_in_background {
                                     memory::set_background_efficiency(false);
                                 }
-                                memory::restore_normal_memory_level(
-                                    &main_webview,
-                                    cfg.ram_preset,
-                                );
+                                memory::restore_normal_memory_level(&app.webview);
                             }
                         }
                         WindowEvent::Resized(size) => {
                             if size.width == 0 || size.height == 0 {
-                                // Minimized to taskbar — immediately trim RAM & enable EcoQoS
-                                if cfg.eco_qos_in_background {
-                                    memory::set_background_efficiency(true);
-                                }
-                                let _ = memory::trim_webview_now(&main_webview, cfg.ram_preset);
-                            } else if size.width >= 640 && size.height >= 440 {
-                                let scale = main_window.scale_factor();
-                                cfg.window_width = (size.width as f64 / scale).round() as u32;
-                                cfg.window_height = (size.height as f64 / scale).round() as u32;
+                                // Minimized to taskbar — offload EcoQoS + trim to worker (never block UI thread)
+                                app.trigger_async_trim(
+                                    app.cfg.eco_qos_in_background,
+                                    false,
+                                    false,
+                                    false,
+                                );
+                            } else if size.width >= 640
+                                && size.height >= 440
+                                && !app.window.is_maximized()
+                            {
+                                let scale = app.window.scale_factor();
+                                app.cfg.window_width = (size.width as f64 / scale).round() as u32;
+                                app.cfg.window_height = (size.height as f64 / scale).round() as u32;
                             }
                         }
                         _ => {}
@@ -937,365 +1579,211 @@ fn main() {
                         ..
                     } = ev
                     {
-                        toggle_main_window(
-                            &main_window,
-                            &main_webview,
-                            &mut settings_open,
-                            &cfg,
-                            &is_hidden,
-                            &is_focused,
-                            &in_game_mode,
-                            &mut hidden_since,
-                            &proxy,
-                            app_tray.as_ref(),
-                            &mut last_title_meta,
-                        );
+                        app.toggle_window();
                     }
                 }
 
-                UserEvent::MenuEvent(ev) => {
-                    let id = ev.id.0.as_str();
-                    match id {
-                        ID_TOGGLE => {
-                            toggle_main_window(
-                                &main_window,
-                                &main_webview,
-                                &mut settings_open,
-                                &cfg,
-                                &is_hidden,
-                                &is_focused,
-                                &in_game_mode,
-                                &mut hidden_since,
-                                &proxy,
-                                app_tray.as_ref(),
-                                &mut last_title_meta,
-                            );
-                        }
-                        ID_GAME_MODE => {
-                            enter_game_mode(
-                                &main_window,
-                                &main_webview,
-                                &mut settings_open,
-                                &cfg,
-                                &is_hidden,
-                                &is_focused,
-                                &in_game_mode,
-                                &mut hidden_since,
-                                &proxy,
-                                app_tray.as_ref(),
-                            );
-                        }
-                        ID_SETTINGS => {
-                            open_or_toggle_settings(
-                                &main_window,
-                                &main_webview,
-                                &cfg,
-                                &startup_cfg,
-                                &webview_dir,
-                                &current_effective_args,
-                                last_ram_stats.as_ref(),
-                                &proxy,
-                                &is_hidden,
-                                &is_focused,
-                                &in_game_mode,
-                                &mut hidden_since,
-                                &mut settings_open,
-                                false,
-                            );
-                        }
-                        ID_BRANCH_STABLE => {
-                            switch_branch(
-                                DiscordBranch::Stable,
-                                &mut cfg,
-                                &main_window,
-                                &main_webview,
-                                app_tray.as_ref(),
-                                &mut settings_open,
-                                is_hidden.load(Ordering::Relaxed),
-                                &mut last_title_meta,
-                            );
-                        }
-                        ID_BRANCH_PTB => {
-                            switch_branch(
-                                DiscordBranch::Ptb,
-                                &mut cfg,
-                                &main_window,
-                                &main_webview,
-                                app_tray.as_ref(),
-                                &mut settings_open,
-                                is_hidden.load(Ordering::Relaxed),
-                                &mut last_title_meta,
-                            );
-                        }
-                        ID_BRANCH_CANARY => {
-                            switch_branch(
-                                DiscordBranch::Canary,
-                                &mut cfg,
-                                &main_window,
-                                &main_webview,
-                                app_tray.as_ref(),
-                                &mut settings_open,
-                                is_hidden.load(Ordering::Relaxed),
-                                &mut last_title_meta,
-                            );
-                        }
-                        ID_TRIM_RAM => {
-                            run_turbo_trim(
-                                &main_window,
-                                &main_webview,
-                                &cfg,
-                                app_tray.as_ref(),
-                                is_hidden.load(Ordering::Relaxed),
-                                &mut last_title_meta,
-                            );
-                        }
-                        ID_RELOAD => {
-                            settings_open = false;
-                            let _ = main_webview.load_url(cfg.branch.url());
-                        }
-                        ID_CLEAR_CACHE => {
-                            let _ = cfg.save();
-                            spawn_restart(&["--clear-cache"], &mut instance_guard);
-                            exit_cleanly(
-                                &cfg,
-                                &main_window,
-                                &mut app_tray,
-                                &mut instance_guard,
-                            );
-                        }
-                        ID_QUIT => {
-                            exit_cleanly(
-                                &cfg,
-                                &main_window,
-                                &mut app_tray,
-                                &mut instance_guard,
-                            );
-                        }
-                        _ => {}
+                UserEvent::MenuEvent(ev) => match ev.id.0.as_str() {
+                    ID_TOGGLE => app.toggle_window(),
+                    ID_GAME_MODE => app.enter_game_mode(),
+                    ID_SETTINGS => app.open_or_toggle_settings(false),
+                    ID_BRANCH_STABLE => app.switch_branch(DiscordBranch::Stable),
+                    ID_BRANCH_PTB => app.switch_branch(DiscordBranch::Ptb),
+                    ID_BRANCH_CANARY => app.switch_branch(DiscordBranch::Canary),
+                    ID_TRIM_RAM => app.run_turbo_trim(),
+                    ID_RELOAD => {
+                        app.set_settings_open(false);
+                        let _ = app.webview.load_url(app.cfg.branch.url());
                     }
-                }
+                    ID_CLEAR_CACHE => app.restart_and_exit(&["--clear-cache"]),
+                    ID_QUIT => app.exit_cleanly(),
+                    _ => {}
+                },
 
-                UserEvent::OpenSettings => {
-                    open_or_toggle_settings(
-                        &main_window,
-                        &main_webview,
-                        &cfg,
-                        &startup_cfg,
-                        &webview_dir,
-                        &current_effective_args,
-                        last_ram_stats.as_ref(),
-                        &proxy,
-                        &is_hidden,
-                        &is_focused,
-                        &in_game_mode,
-                        &mut hidden_since,
-                        &mut settings_open,
-                        true,
-                    );
-                }
-
-                UserEvent::TurboTrim => {
-                    run_turbo_trim(
-                        &main_window,
-                        &main_webview,
-                        &cfg,
-                        app_tray.as_ref(),
-                        is_hidden.load(Ordering::Relaxed),
-                        &mut last_title_meta,
-                    );
-                }
+                UserEvent::OpenSettings => app.open_or_toggle_settings(true),
+                UserEvent::TurboTrim => app.run_turbo_trim(),
 
                 UserEvent::MainPageLoaded => {
-                    settings_open = false;
-                    last_title_meta.clear();
-                    let css = themes::build_combined_css(&cfg);
-                    let particles_arg = if particles_loaded {
-                        Some(particle_urls_json.as_str())
-                    } else {
-                        None
-                    };
-                    let features_json =
-                        serde_json::to_string(&cfg.features).unwrap_or_else(|_| "{}".to_string());
-                    let script = themes::build_live_update_script(
-                        &css,
-                        cfg.aggressive_dom_cleaner,
-                        cfg.show_overlay_badge,
-                        cfg.show_red_button,
-                        cfg.reduce_motion,
-                        cfg.always_on_top,
-                        particles_arg,
-                        &features_json,
-                    );
-                    let _ = main_webview.evaluate_script(&script);
+                    app.set_settings_open(false);
+                    app.last_title_meta.clear();
+                    app.apply_live_ui(true);
                     // Non-blocking RAM telemetry refresh (keep Working Set warm for instant first clicks!)
-                    spawn_ram_stats(&proxy, false);
+                    app.worker.request_ram_stats(false);
                 }
 
                 UserEvent::MainWinDrag => {
-                    let _ = main_window.drag_window();
+                    let _ = app.window.drag_window();
                 }
 
                 UserEvent::MainWinMinimize => {
-                    main_window.set_minimized(true);
+                    app.window.set_minimized(true);
                 }
 
                 UserEvent::MainWinMaximize => {
-                    main_window.set_maximized(!main_window.is_maximized());
+                    app.window.set_maximized(!app.window.is_maximized());
                 }
 
                 UserEvent::MainWinClose => {
-                    if handle_main_window_close(
-                        &main_window,
-                        &main_webview,
-                        &mut settings_open,
-                        &cfg,
-                        &is_hidden,
-                        &is_focused,
-                        &in_game_mode,
-                        &mut hidden_since,
-                        &proxy,
-                        app_tray.as_ref(),
-                    ) {
-                        exit_cleanly(
-                            &cfg,
-                            &main_window,
-                            &mut app_tray,
-                            &mut instance_guard,
-                        );
+                    if app.handle_close() {
+                        app.exit_cleanly();
                     }
                 }
 
                 UserEvent::MainWinResize(dir) => {
-                    let _ = main_window.drag_resize_window(dir);
+                    let _ = app.window.drag_resize_window(dir);
                 }
 
                 UserEvent::MainWinAlwaysOnTop(enabled) => {
-                    cfg.always_on_top = enabled;
-                    main_window.set_always_on_top(enabled);
-                    let _ = cfg.save();
+                    app.cfg.always_on_top = enabled;
+                    app.window.set_always_on_top(enabled);
+                    let _ = app.cfg.save();
                 }
 
                 UserEvent::ProxyTestResult { ok, message } => {
-                    if settings_open {
+                    if app.settings_open {
                         let payload = json!({
                             "type": "proxy_test",
                             "ok": ok,
                             "message": message,
                         });
-                        send_to_settings(&main_webview, &payload);
+                        app.send_to_settings(&payload);
                     }
                 }
 
                 UserEvent::AutoTrimTick => {
                     // Only auto-trim when hidden in tray or unfocused — never evict active Working Set!
-                    let hidden = is_hidden.load(Ordering::Relaxed);
-                    let focused = is_focused.load(Ordering::Relaxed);
-                    if (hidden || !focused) && !BG_TRIM_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-                        let p = proxy.clone();
-                        std::thread::spawn(move || {
-                            let (before, after) = memory::trim_process_tree();
-                            BG_TRIM_IN_FLIGHT.store(false, Ordering::Release);
-                            let _ = p.send_event(UserEvent::BgAutoTrimDone { before, after });
-                        });
+                    if app.is_hidden || !app.is_focused {
+                        app.worker.request_bg_auto_trim();
                     }
                 }
 
                 UserEvent::BgAutoTrimDone { before, after } => {
-                    let hidden = is_hidden.load(Ordering::Relaxed);
                     let ws = after.total_working_set_bytes;
-                    last_ram_stats = Some(after.clone());
-                    update_window_and_tray_ram(
-                        &main_window,
-                        &main_webview,
-                        app_tray.as_ref(),
-                        &cfg,
-                        ws,
-                        in_game_mode.load(Ordering::Relaxed),
-                        hidden,
-                        &mut last_title_meta,
-                    );
-                    if settings_open && !hidden {
+                    app.last_ram_stats = Some(after.clone());
+                    app.update_window_and_tray_ram(ws);
+                    if app.settings_open && !app.is_hidden {
                         let payload = json!({
                             "type": "auto_trimmed",
                             "before": before,
                             "after": after,
                         });
-                        send_to_settings(&main_webview, &payload);
+                        app.send_to_settings(&payload);
                     }
                 }
 
+                UserEvent::ManualTrimDone {
+                    before,
+                    after,
+                    notify_toast,
+                    push_to_settings,
+                } => {
+                    let ws = after.total_working_set_bytes;
+                    let freed_mb = (before
+                        .total_working_set_bytes
+                        .saturating_sub(ws) as f64)
+                        / (1024.0 * 1024.0);
+                    let now_mb = (ws as f64) / (1024.0 * 1024.0);
+                    app.last_ram_stats = Some(after.clone());
+                    app.update_window_and_tray_ram(ws);
+                    if notify_toast && !app.is_hidden {
+                        let msg = format!(
+                            "✡ Очищено {:.1} МБ ОЗУ • Сейчас {:.1} МБ",
+                            freed_mb, now_mb
+                        );
+                        let _ = app
+                            .webview
+                            .evaluate_script(&themes::build_toast_script(&msg));
+                    }
+                    if push_to_settings && app.settings_open && !app.is_hidden {
+                        let payload = json!({
+                            "type": "trimmed",
+                            "before": before,
+                            "after": after,
+                        });
+                        app.send_to_settings(&payload);
+                    }
+                }
+
+                UserEvent::DeferredHiddenTick {
+                    gen,
+                    eco_qos,
+                    should_trim,
+                } => {
+                    if app.is_hidden {
+                        app.worker
+                            .request_deferred_hidden(gen, eco_qos, should_trim);
+                    }
+                }
+
+                UserEvent::TrimFollowupTick { restore_normal } => {
+                    app.worker.request_trim_followup(restore_normal);
+                }
+
                 UserEvent::BlurTrimTick => {
-                    if !settings_open
-                        && !is_focused.load(Ordering::Relaxed)
-                        && !is_hidden.load(Ordering::Relaxed)
-                    {
-                        if cfg.eco_qos_in_background {
-                            memory::set_background_efficiency(true);
-                        }
-                        let (_, after) = memory::trim_webview_now(&main_webview, cfg.ram_preset);
-                        update_window_and_tray_ram(
-                            &main_window,
-                            &main_webview,
-                            app_tray.as_ref(),
-                            &cfg,
-                            after.total_working_set_bytes,
-                            in_game_mode.load(Ordering::Relaxed),
+                    if !app.settings_open && !app.is_focused && !app.is_hidden {
+                        app.trigger_async_trim(
+                            app.cfg.eco_qos_in_background,
                             false,
-                            &mut last_title_meta,
+                            false,
+                            false,
                         );
                     }
                 }
 
                 UserEvent::TitleRamTick => {
-                    spawn_ram_stats(&proxy, false);
+                    app.worker.request_ram_stats(false);
                 }
 
                 UserEvent::RamStatsReady {
-                    stats,
+                    mut stats,
                     push_to_settings,
                 } => {
-                    let ws = stats.total_working_set_bytes;
-                    let hidden = is_hidden.load(Ordering::Relaxed);
-                    update_window_and_tray_ram(
-                        &main_window,
-                        &main_webview,
-                        app_tray.as_ref(),
-                        &cfg,
-                        ws,
-                        in_game_mode.load(Ordering::Relaxed),
-                        hidden,
-                        &mut last_title_meta,
-                    );
-                    if push_to_settings && settings_open && !hidden {
+                    app.update_window_and_tray_ram(stats.total_working_set_bytes);
+                    if push_to_settings && app.settings_open && !app.is_hidden {
                         let payload = json!({
                             "type": "stats",
                             "ram": &stats,
                         });
-                        send_to_settings(&main_webview, &payload);
+                        app.send_to_settings(&payload);
                     }
-                    last_ram_stats = Some(stats);
+                    if stats.processes.is_empty() {
+                        if let Some(ref prev) = app.last_ram_stats {
+                            stats.processes = prev.processes.clone();
+                        }
+                    }
+                    app.last_ram_stats = Some(stats);
                 }
 
                 UserEvent::CacheStatsReady(cache_stats) => {
-                    if settings_open && !is_hidden.load(Ordering::Relaxed) {
+                    if app.settings_open && !app.is_hidden {
                         let payload = json!({
                             "type": "stats",
                             "cache": cache_stats,
                         });
-                        send_to_settings(&main_webview, &payload);
+                        app.send_to_settings(&payload);
                     }
                 }
 
                 UserEvent::VerifyHidden => {
-                    if is_hidden.load(Ordering::Relaxed) && is_hwnd_visible(&main_window) {
-                        force_hide_window(&main_window);
+                    if app.is_hidden && is_hwnd_visible(&app.window) {
+                        force_hide_window(&app.window);
                     }
                 }
 
                 UserEvent::UnreadPings(has_unread) => {
-                    if let Some(ref mut t) = app_tray {
+                    if let Some(ref mut t) = app.tray {
                         t.set_unread_pings(has_unread);
                     }
+                }
+
+                UserEvent::RestoreNormalMemory => {
+                    if !app.is_hidden && app.is_focused {
+                        memory::restore_normal_memory_level(&app.webview);
+                    }
+                }
+
+                UserEvent::ShowFromSecondInstance => {
+                    app.show_from_hidden();
                 }
 
                 UserEvent::SettingsIpc(raw) => {
@@ -1304,94 +1792,43 @@ fn main() {
                     };
                     match cmd {
                         SettingsCmd::Init => {
-                            settings_open = true;
-                            let payload = build_settings_init_payload(
-                                &cfg,
-                                &startup_cfg,
-                                &current_effective_args,
-                                last_ram_stats.as_ref(),
-                            );
-                            send_to_settings(&main_webview, &payload);
-                            spawn_ram_stats(&proxy, true);
-                            spawn_cache_stats(&proxy, &webview_dir);
+                            themes::invalidate_external_themes_cache();
+                            app.set_settings_open(true);
+                            let payload = app.build_settings_init_payload();
+                            app.send_to_settings(&payload);
+                            app.worker.request_ram_stats(true);
+                            app.worker.request_cache_stats(&app.webview_dir);
                         }
                         SettingsCmd::RefreshRamOnly => {
-                            if settings_open && !is_hidden.load(Ordering::Relaxed) {
-                                spawn_ram_stats(&proxy, true);
+                            if app.settings_open && !app.is_hidden {
+                                app.worker.request_ram_stats(true);
                             }
                         }
                         SettingsCmd::TrimRam => {
-                            let (before, after) =
-                                memory::trim_webview_now(&main_webview, cfg.ram_preset);
-                            update_window_and_tray_ram(
-                                &main_window,
-                                &main_webview,
-                                app_tray.as_ref(),
-                                &cfg,
-                                after.total_working_set_bytes,
-                                in_game_mode.load(Ordering::Relaxed),
-                                is_hidden.load(Ordering::Relaxed),
-                                &mut last_title_meta,
-                            );
-                            if settings_open {
-                                let payload = json!({
-                                    "type": "trimmed",
-                                    "before": before,
-                                    "after": after,
-                                });
-                                send_to_settings(&main_webview, &payload);
-                            }
+                            let visible = !app.is_hidden;
+                            app.trigger_async_trim(false, false, true, visible);
                         }
-                        SettingsCmd::EnterGameMode => {
-                            enter_game_mode(
-                                &main_window,
-                                &main_webview,
-                                &mut settings_open,
-                                &cfg,
-                                &is_hidden,
-                                &is_focused,
-                                &in_game_mode,
-                                &mut hidden_since,
-                                &proxy,
-                                app_tray.as_ref(),
-                            );
-                        }
-                        SettingsCmd::WinClose => {
-                            settings_open = false;
-                        }
-                        SettingsCmd::SwitchBranch { branch } => {
-                            switch_branch(
-                                branch,
-                                &mut cfg,
-                                &main_window,
-                                &main_webview,
-                                app_tray.as_ref(),
-                                &mut settings_open,
-                                is_hidden.load(Ordering::Relaxed),
-                                &mut last_title_meta,
-                            );
-                        }
+                        SettingsCmd::EnterGameMode => app.enter_game_mode(),
+                        SettingsCmd::WinClose => app.set_settings_open(false),
+                        SettingsCmd::SwitchBranch { branch } => app.switch_branch(branch),
                         SettingsCmd::SetShowRamTitle { enabled } => {
-                            cfg.show_ram_in_title = enabled;
-                            show_ram_title_flag.store(enabled, Ordering::Relaxed);
-                            let _ = cfg.save();
-                            last_title_meta.clear();
-                            let stats = memory::get_memory_stats();
-                            update_window_and_tray_ram(
-                                &main_window,
-                                &main_webview,
-                                app_tray.as_ref(),
-                                &cfg,
-                                stats.total_working_set_bytes,
-                                in_game_mode.load(Ordering::Relaxed),
-                                is_hidden.load(Ordering::Relaxed),
-                                &mut last_title_meta,
-                            );
+                            app.cfg.show_ram_in_title = enabled;
+                            app.scheduler.update(|st| st.show_ram_in_title = enabled);
+                            let _ = app.cfg.save();
+                            app.last_title_meta.clear();
+                            if let Some(ws) = app
+                                .last_ram_stats
+                                .as_ref()
+                                .map(|s| s.total_working_set_bytes)
+                            {
+                                app.update_window_and_tray_ram(ws);
+                            }
+                            app.worker.request_ram_stats(app.settings_open);
                         }
                         SettingsCmd::SetAutoTrim { seconds } => {
-                            cfg.auto_trim_interval_sec = seconds;
-                            auto_trim_secs.store(seconds, Ordering::Relaxed);
-                            let _ = cfg.save();
+                            app.cfg.auto_trim_interval_sec = seconds;
+                            app.scheduler.update(|st| st.auto_trim_sec = seconds);
+                            let _ = app.cfg.save();
                         }
                         SettingsCmd::PreviewCss {
                             theme_id,
@@ -1402,204 +1839,161 @@ fn main() {
                             show_overlay_badge,
                             show_red_button,
                             custom_css,
+                            features,
                         } => {
-                            cfg.theme_id = theme_id;
-                            cfg.theme_style = theme_style;
-                            cfg.hide_nitro_upsells = hide_nitro_upsells;
-                            cfg.reduce_motion = reduce_motion;
-                            cfg.aggressive_dom_cleaner = aggressive_dom_cleaner;
-                            cfg.show_overlay_badge = show_overlay_badge;
-                            cfg.show_red_button = show_red_button;
-                            cfg.custom_css = custom_css;
-                            let _ = cfg.save();
-
-                            let particles_arg = sync_lazy_particles(
-                                cfg.show_red_button,
-                                &mut particles_loaded,
-                                &mut particle_urls_json,
-                            );
-                            let css = themes::build_combined_css(&cfg);
-                            let features_json = serde_json::to_string(&cfg.features)
-                                .unwrap_or_else(|_| "{}".to_string());
-                            let script = themes::build_live_update_script(
-                                &css,
-                                cfg.aggressive_dom_cleaner,
-                                cfg.show_overlay_badge,
-                                cfg.show_red_button,
-                                cfg.reduce_motion,
-                                cfg.always_on_top,
-                                particles_arg,
-                                &features_json,
-                            );
-                            let _ = main_webview.evaluate_script(&script);
+                            app.cfg.theme_id = theme_id;
+                            app.cfg.theme_style = theme_style;
+                            app.cfg.hide_nitro_upsells = hide_nitro_upsells;
+                            app.cfg.reduce_motion = reduce_motion;
+                            app.cfg.aggressive_dom_cleaner = aggressive_dom_cleaner;
+                            app.cfg.show_overlay_badge = show_overlay_badge;
+                            app.cfg.show_red_button = show_red_button;
+                            app.cfg.custom_css = custom_css;
+                            if let Some(f) = features {
+                                app.cfg.features = f;
+                            }
+                            let _ = app.cfg.save();
+                            app.apply_live_ui(false);
                         }
                         SettingsCmd::Save {
                             config: mut new_cfg,
                             restart,
                         } => {
                             // Preserve live titlebar toggles, pinned DMs & window size
-                            new_cfg.window_width = cfg.window_width;
-                            new_cfg.window_height = cfg.window_height;
-                            new_cfg.always_on_top = cfg.always_on_top;
-                            new_cfg.pinned_dms = cfg.pinned_dms.clone();
+                            new_cfg.window_width = app.cfg.window_width;
+                            new_cfg.window_height = app.cfg.window_height;
+                            new_cfg.always_on_top = app.cfg.always_on_top;
+                            new_cfg.pinned_dms = app.cfg.pinned_dms.clone();
 
-                            let need_restart = startup_cfg.requires_restart(&new_cfg);
-                            let branch_changed = cfg.branch != new_cfg.branch;
+                            let need_restart = app.startup_cfg.requires_restart(&new_cfg);
+                            let branch_changed = app.cfg.branch != new_cfg.branch;
 
                             let autostart_err =
                                 autostart::set_enabled(new_cfg.autostart, new_cfg.start_minimized)
                                     .err();
+                            if autostart_err.is_some() {
+                                new_cfg.autostart = autostart::is_enabled();
+                            }
                             let save_err = new_cfg.save().err();
 
-                            let combined_err = match (save_err, autostart_err) {
+                            let combined_err = match (save_err.as_ref(), autostart_err.as_ref()) {
                                 (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-                                (Some(a), None) => Some(a),
-                                (None, Some(b)) => Some(b),
+                                (Some(a), None) => Some(a.clone()),
+                                (None, Some(b)) => Some(b.clone()),
                                 (None, None) => None,
                             };
 
-                            if combined_err.is_none() {
-                                cfg = new_cfg;
-                                auto_trim_secs
-                                    .store(cfg.auto_trim_interval_sec, Ordering::Relaxed);
-                                trim_on_blur.store(cfg.trim_on_blur, Ordering::Relaxed);
-                                show_ram_title_flag
-                                    .store(cfg.show_ram_in_title, Ordering::Relaxed);
-                                current_effective_args = cfg.build_browser_args();
-
-                                let particles_arg = sync_lazy_particles(
-                                    cfg.show_red_button,
-                                    &mut particles_loaded,
-                                    &mut particle_urls_json,
-                                );
-                                let css = themes::build_combined_css(&cfg);
-                                let features_json = serde_json::to_string(&cfg.features)
-                                    .unwrap_or_else(|_| "{}".to_string());
-                                let script = themes::build_live_update_script(
-                                    &css,
-                                    cfg.aggressive_dom_cleaner,
-                                    cfg.show_overlay_badge,
-                                    cfg.show_red_button,
-                                    cfg.reduce_motion,
-                                    cfg.always_on_top,
-                                    particles_arg,
-                                    &features_json,
-                                );
-                                let _ = main_webview.evaluate_script(&script);
+                            if save_err.is_none() {
+                                app.cfg = new_cfg;
+                                app.scheduler.update(|st| {
+                                    st.auto_trim_sec = app.cfg.auto_trim_interval_sec;
+                                    st.trim_on_blur = app.cfg.trim_on_blur;
+                                    st.show_ram_in_title = app.cfg.show_ram_in_title;
+                                });
+                                app.current_effective_args = app.cfg.build_browser_args();
+                                themes::invalidate_external_themes_cache();
+                                app.apply_live_ui(false);
 
                                 if branch_changed {
-                                    if let Some(ref t) = app_tray {
-                                        t.set_branch(cfg.branch);
+                                    if let Some(ref t) = app.tray {
+                                        t.set_branch(app.cfg.branch);
                                     }
                                     if !restart {
-                                        settings_open = false;
-                                        let _ = main_webview.load_url(cfg.branch.url());
+                                        app.set_settings_open(false);
+                                        let _ = app.webview.load_url(app.cfg.branch.url());
                                     }
                                 }
 
-                                last_title_meta.clear();
-                                let stats = memory::get_memory_stats();
-                                update_window_and_tray_ram(
-                                    &main_window,
-                                    &main_webview,
-                                    app_tray.as_ref(),
-                                    &cfg,
-                                    stats.total_working_set_bytes,
-                                    in_game_mode.load(Ordering::Relaxed),
-                                    is_hidden.load(Ordering::Relaxed),
-                                    &mut last_title_meta,
-                                );
+                                app.last_title_meta.clear();
+                                if let Some(ws) = app
+                                    .last_ram_stats
+                                    .as_ref()
+                                    .map(|s| s.total_working_set_bytes)
+                                {
+                                    app.update_window_and_tray_ram(ws);
+                                }
+                                app.worker.request_ram_stats(app.settings_open);
 
-                                if restart {
-                                    spawn_restart(&[], &mut instance_guard);
-                                    exit_cleanly(
-                                        &cfg,
-                                        &main_window,
-                                        &mut app_tray,
-                                        &mut instance_guard,
-                                    );
+                                if restart && combined_err.is_none() {
+                                    app.restart_and_exit(&[]);
                                 }
                             }
 
-                            if settings_open {
+                            if app.settings_open {
                                 let payload = json!({
                                     "type": "saved",
                                     "error": combined_err,
-                                    "effective_args": current_effective_args,
+                                    "effective_args": &app.current_effective_args,
                                     "restart_recommended": need_restart,
                                 });
-                                send_to_settings(&main_webview, &payload);
+                                app.send_to_settings(&payload);
                             }
                         }
                         SettingsCmd::ClearCache { full_reset } => {
-                            let _ = cfg.save();
                             let flag = if full_reset {
                                 "--reset-profile"
                             } else {
                                 "--clear-cache"
                             };
-                            spawn_restart(&[flag], &mut instance_guard);
-                            exit_cleanly(
-                                &cfg,
-                                &main_window,
-                                &mut app_tray,
-                                &mut instance_guard,
-                            );
+                            app.restart_and_exit(&[flag]);
                         }
                         SettingsCmd::OpenThemesDir => {
+                            themes::invalidate_external_themes_cache();
                             open_folder_in_explorer(&AppConfig::themes_dir());
                         }
                         SettingsCmd::OpenDataDir => {
-                            open_folder_in_explorer(&webview_dir);
+                            open_folder_in_explorer(&app.webview_dir);
                         }
                         SettingsCmd::OpenParticlesDir => {
                             particles::ensure_default_textures();
+                            particles::invalidate_texture_names_cache();
                             open_folder_in_explorer(&particles::particles_dir());
                         }
                         SettingsCmd::ReloadParticles => {
-                            let files = if cfg.show_red_button || particles_loaded {
+                            particles::invalidate_texture_names_cache();
+                            let files = if app.cfg.show_red_button || app.particles_loaded {
                                 let (urls_json, files) = particles::load_textures_json();
-                                particle_urls_json = urls_json;
-                                particles_loaded = true;
+                                app.particle_urls_json = urls_json;
+                                app.particles_loaded = true;
                                 let script = format!(
                                     "if (window.__rustcordSetParticles) window.__rustcordSetParticles({});",
-                                    particle_urls_json
+                                    app.particle_urls_json
                                 );
-                                let _ = main_webview.evaluate_script(&script);
+                                let _ = app.webview.evaluate_script(&script);
                                 files
                             } else {
                                 particles::list_texture_names()
                             };
-                            if settings_open {
+                            if app.settings_open {
                                 let payload = json!({
                                     "type": "particles_reloaded",
                                     "particles_dir": particles::particles_dir().display().to_string(),
                                     "particle_files": files,
                                 });
-                                send_to_settings(&main_webview, &payload);
+                                app.send_to_settings(&payload);
                             }
                         }
                         SettingsCmd::TestRedButton => {
-                            if !particles_loaded {
+                            if !app.particles_loaded {
                                 let (urls_json, _) = particles::load_textures_json();
-                                particle_urls_json = urls_json;
-                                particles_loaded = true;
+                                app.particle_urls_json = urls_json;
+                                app.particles_loaded = true;
                                 let load_script = format!(
                                     "if (window.__rustcordSetParticles) window.__rustcordSetParticles({});",
-                                    particle_urls_json
+                                    app.particle_urls_json
                                 );
-                                let _ = main_webview.evaluate_script(&load_script);
+                                let _ = app.webview.evaluate_script(&load_script);
                             }
-                            let _ = main_webview.evaluate_script(
+                            let _ = app.webview.evaluate_script(
                                 "if (window.__rustcordBurstSparks) window.__rustcordBurstSparks();",
                             );
                         }
                         SettingsCmd::TestProxy { proxy: proxy_cfg } => {
-                            spawn_proxy_test(proxy_cfg, proxy.clone());
+                            spawn_proxy_test(proxy_cfg, app.proxy.clone());
                         }
                         SettingsCmd::SavePinnedDms { pinned_dms } => {
-                            cfg.pinned_dms = pinned_dms;
-                            let _ = cfg.save();
+                            app.cfg.pinned_dms = pinned_dms;
+                            let _ = app.cfg.save();
                         }
                     }
                 }
@@ -1610,329 +2004,63 @@ fn main() {
     });
 }
 
-fn sync_lazy_particles<'a>(
-    show_red_button: bool,
-    particles_loaded: &mut bool,
-    particle_urls_json: &'a mut String,
-) -> Option<&'a str> {
-    if show_red_button && !*particles_loaded {
-        let (urls_json, _) = particles::load_textures_json();
-        *particle_urls_json = urls_json;
-        *particles_loaded = true;
-        Some(particle_urls_json.as_str())
-    } else if !show_red_button && *particles_loaded {
-        *particle_urls_json = "[]".to_string();
-        *particles_loaded = false;
-        Some(particle_urls_json.as_str())
-    } else {
-        None
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn run_turbo_trim(
-    window: &Window,
-    webview: &WebView,
-    cfg: &AppConfig,
-    tray: Option<&AppTray>,
-    is_hidden: bool,
-    last_meta: &mut String,
-) {
-    let (before, after) = memory::trim_webview_now(webview, cfg.ram_preset);
-    let freed_mb = (before
-        .total_working_set_bytes
-        .saturating_sub(after.total_working_set_bytes) as f64)
-        / (1024.0 * 1024.0);
-    let now_mb = (after.total_working_set_bytes as f64) / (1024.0 * 1024.0);
-    update_window_and_tray_ram(
-        window,
-        webview,
-        tray,
-        cfg,
-        after.total_working_set_bytes,
-        false,
-        is_hidden,
-        last_meta,
-    );
-    if !is_hidden {
-        let msg = format!(
-            "✡ Очищено {:.1} МБ ОЗУ • Сейчас {:.1} МБ",
-            freed_mb, now_mb
-        );
-        let _ = webview.evaluate_script(&themes::build_toast_script(&msg));
-    }
-}
-
-/// Unified, race-free hide-to-tray routine:
-/// 1. Runs JS cleanup BEFORE hiding WebView2
-/// 2. Synchronously hides the parent Win32 HWND (ShowWindow + SetWindowPos)
-/// 3. Hides WebView2 and schedules background EcoQoS/trim (never blocking the Win32 message pump)
-/// 4. Schedules a 60ms + 220ms visibility watchdog to guarantee zero stuck white rectangles.
-#[allow(clippy::too_many_arguments)]
-fn hide_main_window_to_tray(
-    window: &Window,
-    webview: &WebView,
-    settings_open: &mut bool,
-    cfg: &AppConfig,
-    mode: config::TrayMemoryMode,
-    eco_qos: bool,
-    game_mode: bool,
-    is_hidden: &Arc<AtomicBool>,
-    is_focused: &Arc<AtomicBool>,
-    in_game_mode: &Arc<AtomicBool>,
-    hidden_since: &mut Option<Instant>,
-    proxy: &EventLoopProxy<UserEvent>,
-    tray: Option<&AppTray>,
-) {
-    close_settings_overlay(webview, settings_open);
-    if mode != config::TrayMemoryMode::KeepActive {
-        let _ = webview.evaluate_script(
-            "if (window.__rustcordOptimizeRam) window.__rustcordOptimizeRam(true);",
-        );
+    #[test]
+    fn test_http_url_validation() {
+        assert!(is_valid_http_url("https://www.youtube.com/watch?v=abc&t=42"));
+        assert!(is_valid_http_url("http://localhost:8080/test"));
+        assert!(is_valid_http_url("HTTPS://EXAMPLE.COM/path"));
+        assert!(!is_valid_http_url(""));
+        assert!(!is_valid_http_url("javascript:alert(1)"));
+        assert!(!is_valid_http_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_valid_http_url("ms-msdt:/id"));
+        assert!(!is_valid_http_url("https://example.com/\r\nInjected"));
     }
 
-    *hidden_since = Some(Instant::now());
-    is_hidden.store(true, Ordering::Relaxed);
-    is_focused.store(false, Ordering::Relaxed);
-    in_game_mode.store(game_mode, Ordering::Relaxed);
+    #[test]
+    fn test_discord_origin_checks() {
+        assert!(is_trusted_discord_origin("https://discord.com/app"));
+        assert!(is_trusted_discord_origin("https://discord.com"));
+        assert!(is_trusted_discord_origin("https://ptb.discord.com/channels/@me"));
+        assert!(is_trusted_discord_origin("https://canary.discord.com/?foo=1"));
+        assert!(is_trusted_discord_origin("https://discordapp.com/invite/abc"));
 
-    force_hide_window(window);
-    memory::apply_hidden_state(webview, mode, eco_qos);
+        assert!(!is_trusted_discord_origin("https://discord.com.evil.com/app"));
+        assert!(!is_trusted_discord_origin("http://discord.com/app"));
+        assert!(!is_trusted_discord_origin("about:blank"));
+        assert!(!is_trusted_discord_origin("https://evil.example/"));
 
-    if let Some(t) = tray {
-        t.set_tooltip_with_ram(cfg.branch, None, game_mode);
+        assert!(is_discord_internal_url("about:blank"));
+        assert!(is_discord_internal_url("https://discord.com/channels/@me"));
+        assert!(!is_discord_internal_url("https://discord.com.evil.com/"));
+
+        assert!(is_trusted_ipc_origin("https://discord.com/channels/@me"));
+        assert!(is_trusted_ipc_origin("chrome-error://chromewebdata/"));
+        assert!(!is_trusted_ipc_origin("about:blank"));
+        assert!(!is_trusted_ipc_origin("https://evil.example/"));
     }
 
-    // Watchdog: verify HWND actually stayed hidden after any queued click/focus messages drain
-    let p = proxy.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
-        let _ = p.send_event(UserEvent::VerifyHidden);
-        std::thread::sleep(Duration::from_millis(160));
-        let _ = p.send_event(UserEvent::VerifyHidden);
-    });
-}
+    #[test]
+    fn test_parse_cli_args_and_resize_dir() {
+        let cli = parse_cli_args_from([
+            "--minimized",
+            "--clear-cache",
+            "--wait-pid",
+            "4242",
+            "--unknown",
+        ]);
+        assert!(cli.minimized);
+        assert!(cli.clear_cache);
+        assert!(!cli.reset_profile);
+        assert_eq!(cli.wait_pid, Some(4242));
 
-/// Returns `true` if the application should exit completely.
-#[allow(clippy::too_many_arguments)]
-fn handle_main_window_close(
-    window: &Window,
-    webview: &WebView,
-    settings_open: &mut bool,
-    cfg: &AppConfig,
-    is_hidden: &Arc<AtomicBool>,
-    is_focused: &Arc<AtomicBool>,
-    in_game_mode: &Arc<AtomicBool>,
-    hidden_since: &mut Option<Instant>,
-    proxy: &EventLoopProxy<UserEvent>,
-    tray: Option<&AppTray>,
-) -> bool {
-    if cfg.auto_game_mode_on_close && tray.is_some() {
-        enter_game_mode(
-            window,
-            webview,
-            settings_open,
-            cfg,
-            is_hidden,
-            is_focused,
-            in_game_mode,
-            hidden_since,
-            proxy,
-            tray,
-        );
-        false
-    } else if cfg.minimize_to_tray && tray.is_some() {
-        hide_main_window_to_tray(
-            window,
-            webview,
-            settings_open,
-            cfg,
-            cfg.tray_memory_mode,
-            cfg.eco_qos_in_background,
-            false,
-            is_hidden,
-            is_focused,
-            in_game_mode,
-            hidden_since,
-            proxy,
-            tray,
-        );
-        false
-    } else {
-        let _ = cfg.save();
-        true
+        assert!(matches!(
+            parse_resize_dir("SouthEast"),
+            Some(ResizeDirection::SouthEast)
+        ));
+        assert!(parse_resize_dir("Invalid").is_none());
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enter_game_mode(
-    window: &Window,
-    webview: &WebView,
-    settings_open: &mut bool,
-    cfg: &AppConfig,
-    is_hidden: &Arc<AtomicBool>,
-    is_focused: &Arc<AtomicBool>,
-    in_game_mode: &Arc<AtomicBool>,
-    hidden_since: &mut Option<Instant>,
-    proxy: &EventLoopProxy<UserEvent>,
-    tray: Option<&AppTray>,
-) {
-    hide_main_window_to_tray(
-        window,
-        webview,
-        settings_open,
-        cfg,
-        config::TrayMemoryMode::LowMemory,
-        true,
-        true,
-        is_hidden,
-        is_focused,
-        in_game_mode,
-        hidden_since,
-        proxy,
-        tray,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn toggle_main_window(
-    window: &Window,
-    webview: &WebView,
-    settings_open: &mut bool,
-    cfg: &AppConfig,
-    is_hidden: &Arc<AtomicBool>,
-    is_focused: &Arc<AtomicBool>,
-    in_game_mode: &Arc<AtomicBool>,
-    hidden_since: &mut Option<Instant>,
-    proxy: &EventLoopProxy<UserEvent>,
-    tray: Option<&AppTray>,
-    last_meta: &mut String,
-) {
-    let currently_hidden = is_hidden.load(Ordering::Relaxed);
-    let currently_focused = is_focused.load(Ordering::Relaxed);
-    if currently_hidden || !currently_focused {
-        *hidden_since = None;
-        in_game_mode.store(false, Ordering::Relaxed);
-        is_hidden.store(false, Ordering::Relaxed);
-        is_focused.store(true, Ordering::Relaxed);
-        memory::apply_visible_state(
-            webview,
-            cfg.tray_memory_mode,
-            cfg.ram_preset,
-            cfg.eco_qos_in_background,
-        );
-        force_show_window(window);
-        last_meta.clear();
-        spawn_ram_stats(proxy, false);
-    } else if cfg.auto_game_mode_on_close {
-        enter_game_mode(
-            window,
-            webview,
-            settings_open,
-            cfg,
-            is_hidden,
-            is_focused,
-            in_game_mode,
-            hidden_since,
-            proxy,
-            tray,
-        );
-    } else {
-        hide_main_window_to_tray(
-            window,
-            webview,
-            settings_open,
-            cfg,
-            cfg.tray_memory_mode,
-            cfg.eco_qos_in_background,
-            false,
-            is_hidden,
-            is_focused,
-            in_game_mode,
-            hidden_since,
-            proxy,
-            tray,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn switch_branch(
-    branch: DiscordBranch,
-    cfg: &mut AppConfig,
-    window: &Window,
-    webview: &WebView,
-    tray: Option<&AppTray>,
-    settings_open: &mut bool,
-    is_hidden: bool,
-    last_meta: &mut String,
-) {
-    cfg.branch = branch;
-    let _ = cfg.save();
-    *settings_open = false;
-    last_meta.clear();
-    if let Some(t) = tray {
-        t.set_branch(branch);
-    }
-    let stats = memory::get_memory_stats();
-    update_window_and_tray_ram(
-        window,
-        webview,
-        tray,
-        cfg,
-        stats.total_working_set_bytes,
-        false,
-        is_hidden,
-        last_meta,
-    );
-    let _ = webview.load_url(branch.url());
-}
-
-#[allow(clippy::too_many_arguments)]
-fn open_or_toggle_settings(
-    main_window: &Window,
-    main_webview: &WebView,
-    cfg: &AppConfig,
-    startup_cfg: &AppConfig,
-    webview_dir: &std::path::Path,
-    effective_args: &str,
-    last_ram: Option<&memory::MemoryStats>,
-    proxy: &EventLoopProxy<UserEvent>,
-    is_hidden: &Arc<AtomicBool>,
-    is_focused: &Arc<AtomicBool>,
-    in_game_mode: &Arc<AtomicBool>,
-    hidden_since: &mut Option<Instant>,
-    settings_open: &mut bool,
-    allow_toggle_close: bool,
-) {
-    let was_hidden = is_hidden.load(Ordering::Relaxed);
-    if was_hidden {
-        *hidden_since = None;
-        in_game_mode.store(false, Ordering::Relaxed);
-        is_hidden.store(false, Ordering::Relaxed);
-        is_focused.store(true, Ordering::Relaxed);
-        memory::apply_visible_state(
-            main_webview,
-            cfg.tray_memory_mode,
-            cfg.ram_preset,
-            cfg.eco_qos_in_background,
-        );
-        force_show_window(main_window);
-    } else {
-        main_window.set_minimized(false);
-        main_window.set_focus();
-    }
-
-    if *settings_open && allow_toggle_close && !was_hidden {
-        close_settings_overlay(main_webview, settings_open);
-        return;
-    }
-
-    let payload = build_settings_init_payload(cfg, startup_cfg, effective_args, last_ram);
-    let script = settings_ui::build_open_settings_script(&payload);
-    let _ = main_webview.evaluate_script(&script);
-    *settings_open = true;
-
-    // Fetch fresh RAM & disk cache stats asynchronously without delaying modal open
-    spawn_ram_stats(proxy, true);
-    spawn_cache_stats(proxy, webview_dir);
 }

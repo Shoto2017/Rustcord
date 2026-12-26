@@ -24,13 +24,17 @@
   function getWpCache() {
     try {
       if (!wpRequire && Array.isArray(window.webpackChunkdiscord_app)) {
+        const arr = window.webpackChunkdiscord_app;
+        const beforeLen = arr.length;
         const sym = Symbol('rc_wp');
-        window.webpackChunkdiscord_app.push([
+        arr.push([
           [sym],
           {},
           (r) => { wpRequire = r; },
         ]);
-        window.webpackChunkdiscord_app.pop();
+        if (arr.length > beforeLen) {
+          arr.pop();
+        }
       }
       return wpRequire && wpRequire.c ? wpRequire.c : null;
     } catch (_) {

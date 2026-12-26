@@ -1,5 +1,30 @@
 use std::f32::consts::PI;
 
+// Precomputed constants for the 6 rivets (r = 0.805) and 2 equilateral triangles (r = 0.615)
+// sqrt(3)/2 = 0.8660254037844386
+const SQRT3_2: f32 = 0.866_025_4;
+const RIVET_R: f32 = 0.805;
+const RIVETS: [(f32, f32); 6] = [
+    (0.0, -RIVET_R),
+    (RIVET_R * SQRT3_2, -RIVET_R * 0.5),
+    (RIVET_R * SQRT3_2, RIVET_R * 0.5),
+    (0.0, RIVET_R),
+    (-RIVET_R * SQRT3_2, RIVET_R * 0.5),
+    (-RIVET_R * SQRT3_2, -RIVET_R * 0.5),
+];
+
+const STAR_R: f32 = 0.615;
+const UP_PTS: [(f32, f32); 3] = [
+    (0.0, -STAR_R),
+    (STAR_R * SQRT3_2, STAR_R * 0.5),
+    (-STAR_R * SQRT3_2, STAR_R * 0.5),
+];
+const DN_PTS: [(f32, f32); 3] = [
+    (0.0, STAR_R),
+    (-STAR_R * SQRT3_2, -STAR_R * 0.5),
+    (STAR_R * SQRT3_2, -STAR_R * 0.5),
+];
+
 /// Signed distance to a line segment from `a` to `b`.
 fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let pax = px - ax;
@@ -68,10 +93,7 @@ fn sample_rust_star_of_david(nx: f32, ny: f32) -> [f32; 4] {
         col[2] = col[2] * (1.0 - rim_t) + mb * rim_t;
 
         // Dark recessed rivets on the gear ring (6 rivets aligned with star vertices)
-        for i in 0..6 {
-            let a = -PI / 2.0 + (i as f32) * PI / 3.0;
-            let rx = a.cos() * 0.805;
-            let ry = a.sin() * 0.805;
+        for &(rx, ry) in &RIVETS {
             let rd = (nx - rx).hypot(ny - ry);
             if rd < 0.040 {
                 let rv = ((0.040 - rd) / 0.015).clamp(0.0, 1.0);
@@ -83,20 +105,7 @@ fn sample_rust_star_of_david(nx: f32, ny: f32) -> [f32; 4] {
     }
 
     // 2. Star of David (Hexagram): two equilateral triangles (Up and Down)
-    let star_r = 0.615_f32;
     let stroke_half = 0.058_f32;
-
-    // Triangle A (pointing UP): angles -90, 30, 150 deg
-    let mut up_pts = [(0.0_f32, 0.0_f32); 3];
-    // Triangle B (pointing DOWN): angles 90, 210, 330 deg
-    let mut dn_pts = [(0.0_f32, 0.0_f32); 3];
-
-    for i in 0..3 {
-        let au = -PI / 2.0 + (i as f32) * (2.0 * PI / 3.0);
-        up_pts[i] = (au.cos() * star_r, au.sin() * star_r);
-        let ad = PI / 2.0 + (i as f32) * (2.0 * PI / 3.0);
-        dn_pts[i] = (ad.cos() * star_r, ad.sin() * star_r);
-    }
 
     let mut d_up = f32::MAX;
     let mut d_dn = f32::MAX;
@@ -105,18 +114,18 @@ fn sample_rust_star_of_david(nx: f32, ny: f32) -> [f32; 4] {
         d_up = d_up.min(sd_segment(
             nx,
             ny,
-            up_pts[i].0,
-            up_pts[i].1,
-            up_pts[j].0,
-            up_pts[j].1,
+            UP_PTS[i].0,
+            UP_PTS[i].1,
+            UP_PTS[j].0,
+            UP_PTS[j].1,
         ));
         d_dn = d_dn.min(sd_segment(
             nx,
             ny,
-            dn_pts[i].0,
-            dn_pts[i].1,
-            dn_pts[j].0,
-            dn_pts[j].1,
+            DN_PTS[i].0,
+            DN_PTS[i].1,
+            DN_PTS[j].0,
+            DN_PTS[j].1,
         ));
     }
 
@@ -227,6 +236,45 @@ pub fn generate_icon_rgba_sized(size: u32) -> (Vec<u8>, u32, u32) {
     (data, size, size)
 }
 
+/// Fast 2x2 premultiplied-alpha box downsample from `size x size` to `(size/2) x (size/2)`.
+#[allow(dead_code)]
+pub fn downsample_half_rgba(rgba: &[u8], size: u32) -> (Vec<u8>, u32, u32) {
+    let out_size = (size / 2).max(1);
+    if size < 2 || rgba.len() < (size * size * 4) as usize {
+        return generate_icon_rgba_sized(out_size);
+    }
+    let mut out = vec![0u8; (out_size * out_size * 4) as usize];
+    for y in 0..out_size {
+        for x in 0..out_size {
+            let mut acc_r = 0.0_f32;
+            let mut acc_g = 0.0_f32;
+            let mut acc_b = 0.0_f32;
+            let mut acc_a = 0.0_f32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let sx = x * 2 + dx;
+                    let sy = y * 2 + dy;
+                    let idx = ((sy * size + sx) * 4) as usize;
+                    let a = rgba[idx + 3] as f32 / 255.0;
+                    acc_r += (rgba[idx] as f32) * a;
+                    acc_g += (rgba[idx + 1] as f32) * a;
+                    acc_b += (rgba[idx + 2] as f32) * a;
+                    acc_a += a;
+                }
+            }
+            let a = (acc_a * 0.25).clamp(0.0, 1.0);
+            let oidx = ((y * out_size + x) * 4) as usize;
+            if a > 0.0001 {
+                out[oidx] = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[oidx + 1] = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[oidx + 2] = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
+                out[oidx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    (out, out_size, out_size)
+}
+
 /// Overlays a crisp red unread-ping indicator dot in the bottom-right corner of an existing RGBA buffer.
 #[allow(dead_code)]
 pub fn overlay_unread_dot(data: &mut [u8], size: u32) {
@@ -273,5 +321,22 @@ pub fn overlay_unread_dot(data: &mut [u8], size: u32) {
             data[idx + 2] = out_b.round().clamp(0.0, 255.0) as u8;
             data[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_icon_generation_and_downsample() {
+        let (rgba64, w64, h64) = generate_icon_rgba_sized(64);
+        assert_eq!((w64, h64), (64, 64));
+        assert_eq!(rgba64.len(), 64 * 64 * 4);
+
+        let (rgba32, w32, h32) = downsample_half_rgba(&rgba64, 64);
+        assert_eq!((w32, h32), (32, 32));
+        assert_eq!(rgba32.len(), 32 * 32 * 4);
+        assert!(rgba32.iter().skip(3).step_by(4).any(|&a| a > 200));
     }
 }

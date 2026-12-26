@@ -25,7 +25,7 @@ pub struct AppTray {
 }
 
 impl AppTray {
-    pub fn new(initial_branch: DiscordBranch) -> Result<Self, String> {
+    pub fn new(initial_branch: DiscordBranch, icon64_rgba: &[u8]) -> Result<Self, String> {
         let menu = Menu::new();
 
         let toggle_item = MenuItem::with_id(ID_TOGGLE, "Показать / Скрыть Discord", true, None);
@@ -82,7 +82,7 @@ impl AppTray {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit_item);
 
-        let (rgba, width, height) = icon::generate_icon_rgba_sized(32);
+        let (rgba, width, height) = icon::downsample_half_rgba(icon64_rgba, 64);
         let mut rgba_unread = rgba.clone();
         icon::overlay_unread_dot(&mut rgba_unread, width);
         let icon_normal = Icon::from_rgba(rgba, width, height)

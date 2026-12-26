@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, ThemeStyle};
 use serde::Serialize;
 use std::fs;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ThemeInfo {
@@ -149,7 +150,6 @@ pub fn builtin_themes() -> Vec<ThemeInfo> {
     ]
 }
 
-#[allow(dead_code)]
 struct ThemeSpec {
     bg_primary: &'static str,
     bg_secondary: &'static str,
@@ -164,8 +164,6 @@ struct ThemeSpec {
     hover_bg: &'static str,
     grad_soft: &'static str,
     grad_vivid: &'static str,
-    tb_soft: &'static str,
-    tb_vivid: &'static str,
 }
 
 fn render_theme_css(spec: &ThemeSpec, style: ThemeStyle) -> String {
@@ -245,7 +243,11 @@ html, body, #app-mount {{
 nav[class*="guilds_"] {{
   background: {bt} !important;
 }}
-div[class*="sidebar_"], div[class*="sidebarList_"], nav[class*="privateChannels_"], aside[class*="membersWrap_"], div[class*="members_"] {{
+[class*="baseLayer_"] div[class*="sidebar_"],
+[class*="baseLayer_"] div[class*="sidebarList_"],
+[class*="baseLayer_"] nav[class*="privateChannels_"],
+[class*="baseLayer_"] aside[class*="membersWrap_"],
+[class*="baseLayer_"] div[class*="members_"] {{
   background: {bs} !important;
 }}
 div[class*="chat_"], main[class*="chatContent_"] {{
@@ -459,8 +461,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(255, 255, 255, 0.08)",
             grad_soft: "linear-gradient(135deg, #3c436b 0%, #242636 50%, #15161e 100%)",
             grad_vivid: "linear-gradient(135deg, #5865f2 0%, #2c325e 48%, #13141f 100%)",
-            tb_soft: "linear-gradient(90deg, #32385c 0%, #1d1f2b 60%, #14151c 100%)",
-            tb_vivid: "linear-gradient(90deg, #4c57d6 0%, #262b52 58%, #12131d 100%)",
         },
         "rust_forged" => ThemeSpec {
             bg_primary: "#1B110E",
@@ -476,8 +476,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(249, 115, 22, 0.14)",
             grad_soft: "linear-gradient(135deg, #69240b 0%, #2b1009 48%, #0d0706 100%)",
             grad_vivid: "linear-gradient(135deg, #d9480f 0%, #6e1d0b 46%, #140807 100%)",
-            tb_soft: "linear-gradient(90deg, #571d09 0%, #240d07 58%, #0d0706 100%)",
-            tb_vivid: "linear-gradient(90deg, #b83b0b 0%, #571608 55%, #140807 100%)",
         },
         "sunset_synthwave" => ThemeSpec {
             bg_primary: "#190D29",
@@ -493,8 +491,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(192, 38, 211, 0.18)",
             grad_soft: "linear-gradient(135deg, #6b1a7a 0%, #2d145c 48%, #0f0a1f 100%)",
             grad_vivid: "linear-gradient(135deg, #d926a9 0%, #5b21b6 48%, #0f172a 100%)",
-            tb_soft: "linear-gradient(90deg, #591566 0%, #25104d 58%, #0d081a 100%)",
-            tb_vivid: "linear-gradient(90deg, #b81f8e 0%, #4b1a99 55%, #0f1526 100%)",
         },
         "aurora_borealis" => ThemeSpec {
             bg_primary: "#0D1B2A",
@@ -510,8 +506,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(45, 212, 191, 0.14)",
             grad_soft: "linear-gradient(135deg, #0d5c56 0%, #16306e 50%, #2d1452 100%)",
             grad_vivid: "linear-gradient(135deg, #0d9488 0%, #1d4ed8 50%, #6b21a8 100%)",
-            tb_soft: "linear-gradient(90deg, #0a4a45 0%, #122759 55%, #230f40 100%)",
-            tb_vivid: "linear-gradient(90deg, #0b7a70 0%, #1740b3 55%, #561a87 100%)",
         },
         "crimson_eclipse" => ThemeSpec {
             bg_primary: "#18090D",
@@ -527,8 +521,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(239, 68, 68, 0.14)",
             grad_soft: "linear-gradient(135deg, #6e1222 0%, #2b0a12 50%, #0b0406 100%)",
             grad_vivid: "linear-gradient(135deg, #dc2626 0%, #610f24 48%, #0c0407 100%)",
-            tb_soft: "linear-gradient(90deg, #590e1c 0%, #21070d 58%, #0b0406 100%)",
-            tb_vivid: "linear-gradient(90deg, #b81f1f 0%, #4d0b1c 55%, #0c0407 100%)",
         },
         "ocean_abyss" => ThemeSpec {
             bg_primary: "#091D2E",
@@ -544,8 +536,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(56, 189, 248, 0.14)",
             grad_soft: "linear-gradient(135deg, #0b4f7a 0%, #0e2854 50%, #050f1f 100%)",
             grad_vivid: "linear-gradient(135deg, #0284c7 0%, #1e40af 50%, #061329 100%)",
-            tb_soft: "linear-gradient(90deg, #094063 0%, #0b2042 58%, #050f1f 100%)",
-            tb_vivid: "linear-gradient(90deg, #0369a1 0%, #18348f 55%, #061329 100%)",
         },
         "cyber_gold" => ThemeSpec {
             bg_primary: "#17130B",
@@ -561,8 +551,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(245, 158, 11, 0.14)",
             grad_soft: "linear-gradient(135deg, #69450b 0%, #2b1d09 50%, #0d0a06 100%)",
             grad_vivid: "linear-gradient(135deg, #d97706 0%, #693b0a 48%, #120d06 100%)",
-            tb_soft: "linear-gradient(90deg, #543709 0%, #211607 58%, #0d0a06 100%)",
-            tb_vivid: "linear-gradient(90deg, #b45309 0%, #522e08 55%, #120d06 100%)",
         },
         "lavender_dusk" => ThemeSpec {
             bg_primary: "#1A1426",
@@ -578,8 +566,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(167, 139, 250, 0.16)",
             grad_soft: "linear-gradient(135deg, #532d8f 0%, #261647 50%, #0e0a1a 100%)",
             grad_vivid: "linear-gradient(135deg, #9333ea 0%, #431d87 48%, #120b24 100%)",
-            tb_soft: "linear-gradient(90deg, #432475 0%, #1e1138 58%, #0e0a1a 100%)",
-            tb_vivid: "linear-gradient(90deg, #7928c4 0%, #36176e 55%, #120b24 100%)",
         },
         "phoenix_ember" => ThemeSpec {
             bg_primary: "#1B1220",
@@ -595,8 +581,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(249, 115, 22, 0.14)",
             grad_soft: "linear-gradient(135deg, #752b18 0%, #3d1636 50%, #120a17 100%)",
             grad_vivid: "linear-gradient(135deg, #ea580c 0%, #7e1d5c 48%, #170b21 100%)",
-            tb_soft: "linear-gradient(90deg, #5e2213 0%, #30112a 58%, #120a17 100%)",
-            tb_vivid: "linear-gradient(90deg, #c2410c 0%, #66164a 55%, #170b21 100%)",
         },
         "amoled" => ThemeSpec {
             bg_primary: "#000000",
@@ -612,8 +596,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(99, 102, 241, 0.14)",
             grad_soft: "linear-gradient(135deg, #1b1d45 0%, #080814 52%, #000000 100%)",
             grad_vivid: "linear-gradient(135deg, #3730a3 0%, #111129 48%, #000000 100%)",
-            tb_soft: "linear-gradient(90deg, #151636 0%, #05050d 60%, #000000 100%)",
-            tb_vivid: "linear-gradient(90deg, #2b2585 0%, #0c0c1f 58%, #000000 100%)",
         },
         "nordic" => ThemeSpec {
             bg_primary: "#2E3440",
@@ -629,8 +611,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(136, 192, 208, 0.14)",
             grad_soft: "linear-gradient(135deg, #3c5d78 0%, #2b3445 50%, #1b202b 100%)",
             grad_vivid: "linear-gradient(135deg, #4c86a8 0%, #34445e 48%, #1d2533 100%)",
-            tb_soft: "linear-gradient(90deg, #314c63 0%, #232a38 58%, #1b202b 100%)",
-            tb_vivid: "linear-gradient(90deg, #3d6e8c 0%, #29364d 55%, #1d2533 100%)",
         },
         "emerald_matrix" => ThemeSpec {
             bg_primary: "#0B1914",
@@ -646,8 +626,6 @@ fn theme_spec(id: &str) -> Option<ThemeSpec> {
             hover_bg: "rgba(16, 185, 129, 0.14)",
             grad_soft: "linear-gradient(135deg, #0d593e 0%, #0a291e 50%, #040f0b 100%)",
             grad_vivid: "linear-gradient(135deg, #059669 0%, #0d4a35 48%, #04120d 100%)",
-            tb_soft: "linear-gradient(90deg, #0a4731 0%, #072118 58%, #040f0b 100%)",
-            tb_vivid: "linear-gradient(90deg, #047857 0%, #093b2a 55%, #04120d 100%)",
         },
         _ => return None,
     })
@@ -829,7 +807,24 @@ button[aria-label*="Подар"],
 }
 "#;
 
+static EXT_THEMES_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn invalidate_external_themes_cache() {
+    if let Some(lock) = EXT_THEMES_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
 fn load_external_theme_files() -> String {
+    let lock = EXT_THEMES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
+        }
+    }
+
     let dir = AppConfig::themes_dir();
     let mut combined = String::new();
     if let Ok(entries) = fs::read_dir(dir) {
@@ -853,6 +848,9 @@ fn load_external_theme_files() -> String {
                 combined.push('\n');
             }
         }
+    }
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(combined.clone());
     }
     combined
 }
@@ -988,6 +986,21 @@ pub fn build_init_script(
     if (el) el.classList.toggle('active', window.__rustcordAlwaysOnTop);
   }};
 
+  window.__rustcordApplyFeatures = function(features) {{
+    if (features && typeof features === 'object') {{
+      window.__rustcordFeatures = features;
+    }}
+    const f = window.__rustcordFeatures || {{}};
+    const relBtn = document.getElementById('rc-tb-rellog');
+    if (relBtn) relBtn.style.display = f.relationship_notifier === false ? 'none' : '';
+    const raBtn = document.getElementById('rc-tb-readall');
+    if (raBtn) raBtn.style.display = f.read_all === false ? 'none' : '';
+    if (typeof window.__rcSyncReadAll === 'function') window.__rcSyncReadAll();
+    if (typeof window.__rcSyncPinDms === 'function') window.__rcSyncPinDms();
+    if (typeof window.__rcSyncRelNotifier === 'function') window.__rcSyncRelNotifier();
+    if (typeof window.__rcSyncProfileActions === 'function') window.__rcSyncProfileActions();
+  }};
+
   window.__rustcordApplyCss = function(cssText) {{
     window.__rustcordCss = cssText;
     const parent = document.head || document.documentElement;
@@ -1084,9 +1097,16 @@ pub fn build_init_script(
       left.appendChild(meta);
 
       left.addEventListener('mousedown', (e) => {{
-        if (e.button === 0 && e.detail === 1) postIpc('win_drag');
+        if (e.button === 0 && e.detail === 1) {{
+          tbDragState.pending = true;
+          tbDragState.x = e.clientX;
+          tbDragState.y = e.clientY;
+        }} else {{
+          tbDragState.pending = false;
+        }}
       }});
       left.addEventListener('dblclick', (e) => {{
+        tbDragState.pending = false;
         e.preventDefault();
         postIpc('win_maximize');
       }});
@@ -1135,6 +1155,9 @@ pub fn build_init_script(
       relLogBtn.className = 'rc-tb-btn';
       relLogBtn.title = 'Лог изменений в друзьях и серверах (RelationshipNotifier)';
       relLogBtn.textContent = '🔔';
+      if (window.__rustcordFeatures && window.__rustcordFeatures.relationship_notifier === false) {{
+        relLogBtn.style.display = 'none';
+      }}
       relLogBtn.addEventListener('click', (e) => {{
         e.preventDefault();
         e.stopPropagation();
@@ -1148,6 +1171,9 @@ pub fn build_init_script(
       readAllBtn.className = 'rc-tb-btn';
       readAllBtn.title = 'Прочитать все уведомления (ReadAllNotifications)';
       readAllBtn.textContent = '✓';
+      if (window.__rustcordFeatures && window.__rustcordFeatures.read_all === false) {{
+        readAllBtn.style.display = 'none';
+      }}
       readAllBtn.addEventListener('click', (e) => {{
         e.preventDefault();
         e.stopPropagation();
@@ -1286,14 +1312,20 @@ pub fn build_init_script(
   let flashY = 0;
   let animRunning = false;
 
+  let shakeTimer = null;
   function triggerScreenShake() {{
     const root = document.getElementById('app-mount');
     if (!root) return;
+    if (shakeTimer) {{
+      clearInterval(shakeTimer);
+      shakeTimer = null;
+    }}
     let step = 0;
-    const shakeTimer = setInterval(() => {{
+    shakeTimer = setInterval(() => {{
       step++;
       if (step > 10) {{
         clearInterval(shakeTimer);
+        shakeTimer = null;
         root.style.transform = '';
         return;
       }}
@@ -1458,20 +1490,48 @@ pub fn build_init_script(
     requestAnimationFrame(tick);
   }};
 
+  const tbDragState = {{ pending: false, x: 0, y: 0 }};
   let dragState = {{ active: false, moved: false, sx: 0, sy: 0, origR: 14, origB: 14, el: null, size: 34 }};
+  function clampFloatingEl(el, size) {{
+    if (!el) return;
+    const curR = parseFloat(el.style.right);
+    const curB = parseFloat(el.style.bottom);
+    if (Number.isFinite(curR)) {{
+      el.style.right = Math.max(6, Math.min(Math.max(6, window.innerWidth - size - 6), curR)) + 'px';
+    }}
+    if (Number.isFinite(curB)) {{
+      el.style.bottom = Math.max(6, Math.min(Math.max(6, window.innerHeight - size - 34), curB)) + 'px';
+    }}
+  }}
   window.addEventListener('mousemove', (e) => {{
+    if (tbDragState.pending) {{
+      if (Math.abs(e.clientX - tbDragState.x) >= 3 || Math.abs(e.clientY - tbDragState.y) >= 3) {{
+        tbDragState.pending = false;
+        postIpc('win_drag');
+      }}
+    }}
     if (!dragState.active || !dragState.el) return;
     const dx = dragState.sx - e.clientX;
     const dy = dragState.sy - e.clientY;
     if (Math.abs(dx) > 8 || Math.abs(dy) > 8) dragState.moved = true;
     if (dragState.moved) {{
-      dragState.el.style.right = Math.max(6, Math.min(window.innerWidth - dragState.size - 6, dragState.origR + dx)) + 'px';
-      dragState.el.style.bottom = Math.max(6, Math.min(window.innerHeight - dragState.size - 34, dragState.origB + dy)) + 'px';
+      dragState.el.style.right = Math.max(6, Math.min(Math.max(6, window.innerWidth - dragState.size - 6), dragState.origR + dx)) + 'px';
+      dragState.el.style.bottom = Math.max(6, Math.min(Math.max(6, window.innerHeight - dragState.size - 34), dragState.origB + dy)) + 'px';
     }}
   }}, true);
   window.addEventListener('mouseup', () => {{
+    tbDragState.pending = false;
     dragState.active = false;
   }}, true);
+  window.addEventListener('blur', () => {{
+    tbDragState.pending = false;
+    dragState.active = false;
+  }});
+  window.addEventListener('resize', () => {{
+    if (window.innerWidth < 100 || window.innerHeight < 100) return;
+    clampFloatingEl(document.getElementById(BADGE_ID), 34);
+    clampFloatingEl(document.getElementById(RED_BTN_ID), 108);
+  }});
 
   window.__rustcordSetBadgeVisible = function(visible) {{
     window.__rustcordShowBadge = !!visible;
@@ -1619,14 +1679,17 @@ pub fn build_init_script(
     }} catch (_) {{}}
   }}
 
-  let titleObserverAttached = false;
+  let observedTitleEl = null;
+  let titleObserver = null;
   function attachTitleObserver() {{
-    if (titleObserverAttached) return;
     const titleEl = document.querySelector('title');
-    if (!titleEl) return;
-    titleObserverAttached = true;
-    const mo = new MutationObserver(checkUnreadPings);
-    mo.observe(titleEl, {{ childList: true, characterData: true, subtree: true }});
+    if (!titleEl || titleEl === observedTitleEl) return;
+    if (titleObserver) {{
+      try {{ titleObserver.disconnect(); }} catch (_) {{}}
+    }}
+    observedTitleEl = titleEl;
+    titleObserver = new MutationObserver(checkUnreadPings);
+    titleObserver.observe(titleEl, {{ childList: true, characterData: true, subtree: true }});
     checkUnreadPings();
   }}
 
@@ -1635,6 +1698,7 @@ pub fn build_init_script(
     window.__rustcordApplyReduceMotion(window.__rustcordReduceMotion);
     ensureShellElements();
     window.__rustcordApplyAlwaysOnTop(window.__rustcordAlwaysOnTop);
+    window.__rustcordApplyFeatures(window.__rustcordFeatures);
     window.__rustcordSetBadgeVisible(window.__rustcordShowBadge);
     window.__rustcordSetRedButtonVisible(window.__rustcordShowRedButton);
     window.__rustcordOptimizeRam(false);
@@ -1651,11 +1715,8 @@ pub fn build_init_script(
 
   setInterval(() => {{
     if (document.hidden) return;
-    if (document.head) {{
-      const s = document.getElementById(STYLE_ID);
-      if (!s || document.head.lastElementChild !== s) {{
-        window.__rustcordApplyCss(window.__rustcordCss);
-      }}
+    if (document.head && !document.getElementById(STYLE_ID)) {{
+      window.__rustcordApplyCss(window.__rustcordCss);
     }}
     ensureShellElements();
     window.__rustcordApplyReduceMotion(window.__rustcordReduceMotion);
@@ -1673,7 +1734,7 @@ pub fn build_init_script(
     if (window.__rustcordAggressive && !document.hidden) {{
       window.__rustcordOptimizeRam(false);
     }}
-  }}, 15000);
+  }}, 30000);
 
   document.addEventListener('visibilitychange', () => {{
     if (document.hidden && window.__rustcordAggressive) {{
@@ -1681,7 +1742,7 @@ pub fn build_init_script(
     }}
   }});
 
-  // Hotkeys: F10 toggles Rustcord Settings overlay, Escape closes it
+  // Hotkeys: F10 toggles Rustcord Settings overlay, Escape closes Settings or RelLog popup
   window.addEventListener('keydown', function(e) {{
     if (e.key === 'F10') {{
       e.preventDefault();
@@ -1691,10 +1752,19 @@ pub fn build_init_script(
       }} else {{
         postIpc('open_settings');
       }}
-    }} else if (e.key === 'Escape' && window.__rustcordSettingsOpen && window.__rustcordCloseSettings) {{
-      e.preventDefault();
-      e.stopPropagation();
-      window.__rustcordCloseSettings();
+    }} else if (e.key === 'Escape') {{
+      if (window.__rustcordSettingsOpen && window.__rustcordCloseSettings) {{
+        e.preventDefault();
+        e.stopPropagation();
+        window.__rustcordCloseSettings();
+      }} else {{
+        const relPop = document.getElementById('rc-rel-log-popup');
+        if (relPop) {{
+          e.preventDefault();
+          e.stopPropagation();
+          relPop.remove();
+        }}
+      }}
     }}
   }}, true);
 }})();
@@ -1729,7 +1799,11 @@ pub fn build_live_update_script(
     format!(
         r##"(function(){{
   window.__rustcordAggressive = {agg_js};
-  window.__rustcordFeatures = {features_json};
+  if (window.__rustcordApplyFeatures) {{
+    window.__rustcordApplyFeatures({features_json});
+  }} else {{
+    window.__rustcordFeatures = {features_json};
+  }}
   if (window.__rustcordApplyCss) {{
     window.__rustcordApplyCss({css_json});
   }} else {{
@@ -1759,4 +1833,27 @@ pub fn build_title_meta_script(meta: &str) -> String {
 pub fn build_toast_script(msg: &str) -> String {
     let msg_json = serde_json::to_string(msg).unwrap_or_else(|_| "\"\"".to_string());
     format!("if (window.__rustcordToast) window.__rustcordToast({msg_json});")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_all_builtin_themes_render_cleanly() {
+        for info in builtin_themes() {
+            for style in [ThemeStyle::Solid, ThemeStyle::GradientSoft, ThemeStyle::GradientVivid] {
+                let cfg = AppConfig {
+                    theme_id: info.id.to_string(),
+                    theme_style: style,
+                    ..Default::default()
+                };
+                let css = build_combined_css(&cfg);
+                assert!(css.contains("#rustcord-titlebar"));
+                if info.supports_style {
+                    assert!(css.contains("[class*=\"baseLayer_\"] div[class*=\"sidebar_\"]"));
+                }
+            }
+        }
+    }
 }

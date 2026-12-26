@@ -4,7 +4,11 @@
 
   const SECTION_ID = 'rustcord-pinned-dms';
   const HOVER_PIN_ID = 'rc-dm-hover-pin';
-  let pinned = Array.isArray(window.__rustcordPinnedDms) ? window.__rustcordPinnedDms.slice() : [];
+  const SNOWFLAKE_RE = /^\d{15,22}$/;
+  let pinned = (Array.isArray(window.__rustcordPinnedDms) ? window.__rustcordPinnedDms : [])
+    .filter((p) => p && typeof p.id === 'string' && SNOWFLAKE_RE.test(p.id))
+    .map((p) => ({ id: p.id, name: String(p.name || ''), avatar: String(p.avatar || '') }));
+  let metaSaveTimer = null;
 
   function savePinned() {
     window.__rustcordPinnedDms = pinned.slice();
@@ -13,9 +17,19 @@
     }
   }
 
+  function scheduleMetaSave() {
+    if (metaSaveTimer) return;
+    metaSaveTimer = setTimeout(() => {
+      metaSaveTimer = null;
+      savePinned();
+    }, 1500);
+  }
+
   window.__rustcordSetPinnedDms = function(list) {
     if (Array.isArray(list)) {
-      pinned = list.slice();
+      pinned = list
+        .filter((p) => p && typeof p.id === 'string' && SNOWFLAKE_RE.test(p.id))
+        .map((p) => ({ id: p.id, name: String(p.name || ''), avatar: String(p.avatar || '') }));
       window.__rustcordPinnedDms = pinned.slice();
       renderPinnedSection(true);
     }
@@ -74,8 +88,12 @@
 
   function renderPinnedSection(force) {
     if (document.hidden && !force) return;
-    const nav = document.querySelector('nav[class*="privateChannels_"]');
+    if (!(window.location.pathname || '').startsWith('/channels/@me')) return;
+    const nav = (cachedPrivateNav && cachedPrivateNav.isConnected)
+      ? cachedPrivateNav
+      : document.querySelector('nav[class*="privateChannels_"]');
     if (!nav) return;
+    cachedPrivateNav = nav;
 
     if (window.__rustcordFeatures && window.__rustcordFeatures.pin_dms === false) {
       const old = document.getElementById(SECTION_ID);
@@ -91,17 +109,21 @@
       return;
     }
 
-    // Refresh avatars/names opportunistically from visible DOM links
+    // Refresh avatars/names opportunistically from visible DOM links & persist changes
+    let metaChanged = false;
     for (let i = 0; i < pinned.length; i++) {
+      if (!SNOWFLAKE_RE.test(pinned[i].id)) continue;
       const link = nav.querySelector(`a[href="/channels/@me/${pinned[i].id}"]`);
       if (link) {
         const fresh = extractDmInfoFromLink(link);
         if (fresh && (fresh.name !== pinned[i].name || (fresh.avatar && fresh.avatar !== pinned[i].avatar))) {
           pinned[i].name = fresh.name;
           if (fresh.avatar) pinned[i].avatar = fresh.avatar;
+          metaChanged = true;
         }
       }
     }
+    if (metaChanged) scheduleMetaSave();
 
     const activePath = window.location.pathname || '';
     const badges = pinned.map((p) => getUnreadBadgeCount(p.id));
@@ -147,18 +169,25 @@
         setTimeout(() => renderPinnedSection(true), 120);
       });
 
+      const makePlaceholder = () => {
+        const ph = document.createElement('span');
+        ph.className = 'rc-pinned-ava rc-pinned-ava-ph';
+        ph.textContent = (item.name || '?').slice(0, 1).toUpperCase();
+        return ph;
+      };
+
       if (item.avatar) {
         const img = document.createElement('img');
         img.className = 'rc-pinned-ava';
         img.src = item.avatar;
         img.alt = '';
         img.decoding = 'async';
+        img.addEventListener('error', () => {
+          if (img.parentNode) img.replaceWith(makePlaceholder());
+        }, { once: true });
         row.appendChild(img);
       } else {
-        const ph = document.createElement('span');
-        ph.className = 'rc-pinned-ava rc-pinned-ava-ph';
-        ph.textContent = (item.name || '?').slice(0, 1).toUpperCase();
-        row.appendChild(ph);
+        row.appendChild(makePlaceholder());
       }
 
       const nameEl = document.createElement('span');
@@ -198,6 +227,7 @@
   let hoverPinBtn = null;
   let hoveredDmInfo = null;
   let hidePinTimer = null;
+  let cachedPrivateNav = null;
 
   function hideHoverPin() {
     if (hoverPinBtn) hoverPinBtn.style.display = 'none';
@@ -238,16 +268,32 @@
       hideHoverPin();
       return;
     }
-    if (e.target && e.target.id === HOVER_PIN_ID) return;
+    if (!(window.location.pathname || '').startsWith('/channels/@me')) {
+      if (hoverPinBtn && hoverPinBtn.style.display !== 'none') hideHoverPin();
+      return;
+    }
+    const target = e.target;
+    if (!target || target.id === HOVER_PIN_ID) return;
 
-    const nav = e.target && e.target.closest ? e.target.closest('nav[class*="privateChannels_"]') : null;
+    // Fast O(1) containment check against cached privateChannels nav before running closest()
+    let nav = cachedPrivateNav && cachedPrivateNav.isConnected ? cachedPrivateNav : null;
+    if (nav && !nav.contains(target)) {
+      if (hoverPinBtn && hoverPinBtn.style.display !== 'none' && !hidePinTimer) {
+        hidePinTimer = setTimeout(hideHoverPin, 160);
+      }
+      return;
+    }
+    if (!nav) {
+      nav = target.closest ? target.closest('nav[class*="privateChannels_"]') : null;
+      if (nav) cachedPrivateNav = nav;
+    }
     if (!nav) {
       if (hoverPinBtn && hoverPinBtn.style.display !== 'none' && !hidePinTimer) {
         hidePinTimer = setTimeout(hideHoverPin, 160);
       }
       return;
     }
-    const link = e.target.closest('a[href^="/channels/@me/"]');
+    const link = target.closest ? target.closest('a[href^="/channels/@me/"]') : null;
     if (!link) return;
     const info = extractDmInfoFromLink(link);
     if (!info) return;
@@ -267,6 +313,13 @@
   }, { passive: true });
 
   document.addEventListener('scroll', hideHoverPin, true);
+
+  window.__rcSyncPinDms = function() {
+    if (window.__rustcordFeatures && window.__rustcordFeatures.pin_dms === false) {
+      hideHoverPin();
+    }
+    renderPinnedSection(true);
+  };
 
   setInterval(() => renderPinnedSection(false), 2000);
 })();

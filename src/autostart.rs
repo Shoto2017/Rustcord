@@ -15,6 +15,16 @@ mod win {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
+    pub(super) fn extract_exe_from_command(cmd: &str) -> &str {
+        let trimmed = cmd.trim();
+        if let Some(rest) = trimmed.strip_prefix('"') {
+            if let Some((quoted, _)) = rest.split_once('"') {
+                return quoted.trim();
+            }
+        }
+        trimmed.split_whitespace().next().unwrap_or("")
+    }
+
     pub fn is_enabled() -> bool {
         let subkey = to_wide(RUN_KEY);
         let value = to_wide(VALUE_NAME);
@@ -25,16 +35,45 @@ mod win {
             {
                 return false;
             }
+            let mut value_type: u32 = 0;
+            let mut byte_len: u32 = 0;
             let status = RegQueryValueExW(
                 hkey,
                 value.as_ptr(),
                 std::ptr::null_mut(),
+                &mut value_type,
                 std::ptr::null_mut(),
+                &mut byte_len,
+            );
+            if status != ERROR_SUCCESS || value_type != REG_SZ || byte_len == 0 {
+                RegCloseKey(hkey);
+                return false;
+            }
+
+            let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+            let status2 = RegQueryValueExW(
+                hkey,
+                value.as_ptr(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                &mut value_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut byte_len,
             );
             RegCloseKey(hkey);
-            status == ERROR_SUCCESS
+            if status2 != ERROR_SUCCESS {
+                return false;
+            }
+
+            let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let raw = String::from_utf16_lossy(&buf[..nul_pos]);
+            let reg_exe = extract_exe_from_command(&raw);
+            if reg_exe.is_empty() {
+                return false;
+            }
+            match std::env::current_exe() {
+                Ok(cur) => cur.to_string_lossy().eq_ignore_ascii_case(reg_exe),
+                Err(_) => true,
+            }
         }
     }
 
@@ -99,4 +138,25 @@ pub fn is_enabled() -> bool {
 #[cfg(not(windows))]
 pub fn set_enabled(_enable: bool, _start_minimized: bool) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win::extract_exe_from_command;
+
+    #[test]
+    fn test_extract_exe_from_command() {
+        assert_eq!(
+            extract_exe_from_command(r#""C:\Program Files\Rustcord\rustcord.exe" --minimized"#),
+            r"C:\Program Files\Rustcord\rustcord.exe"
+        );
+        assert_eq!(
+            extract_exe_from_command(r#""F:\Rustcord\rustcord.exe""#),
+            r"F:\Rustcord\rustcord.exe"
+        );
+        assert_eq!(
+            extract_exe_from_command(r"F:\Rustcord\rustcord.exe --minimized"),
+            r"F:\Rustcord\rustcord.exe"
+        );
+    }
 }

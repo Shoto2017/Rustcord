@@ -121,6 +121,11 @@
     });
   });
 
+  function safeInt(val, fallback) {
+    const n = parseInt(String(val == null ? '' : val).trim(), 10);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
   function renderSparkline() {
     const hist = state.ramHistory;
     if (hist.length === 0) return;
@@ -129,11 +134,17 @@
     const lo = Math.max(0, minVal * 0.85);
     const hi = Math.max(lo + 10, maxVal * 1.1);
     const w = 500, h = 54;
-    const pts = hist.map((v, i) => {
-      const x = hist.length === 1 ? w : (i / (hist.length - 1)) * w;
-      const y = h - 4 - ((v - lo) / (hi - lo)) * (h - 8);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    });
+    let pts;
+    if (hist.length === 1) {
+      const y = h - 4 - ((hist[0] - lo) / (hi - lo)) * (h - 8);
+      pts = [`0.0,${y.toFixed(1)}`, `${w.toFixed(1)},${y.toFixed(1)}`];
+    } else {
+      pts = hist.map((v, i) => {
+        const x = (i / (hist.length - 1)) * w;
+        const y = h - 4 - ((v - lo) / (hi - lo)) * (h - 8);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      });
+    }
     const lineEl = $('spark-line');
     const areaEl = $('spark-area');
     const mmEl = $('spark-minmax');
@@ -248,7 +259,7 @@
   function readFormToConfig() {
     if (!state.config) return;
     const c = state.config;
-    c.auto_trim_interval_sec = Math.max(0, parseInt($('auto-trim-sec').value || '0', 10));
+    c.auto_trim_interval_sec = Math.min(3600, Math.max(0, safeInt($('auto-trim-sec').value, 0)));
     c.aggressive_dom_cleaner = $('aggressive-dom').checked;
     c.trim_on_blur = $('trim-on-blur').checked;
     c.eco_qos_in_background = $('eco-qos').checked;
@@ -265,7 +276,7 @@
     c.proxy.enabled = $('proxy-enabled').checked;
     c.proxy.proxy_type = $('proxy-type').value;
     c.proxy.host = $('proxy-host').value.trim();
-    c.proxy.port = Math.min(65535, Math.max(1, parseInt($('proxy-port').value || '1080', 10)));
+    c.proxy.port = Math.min(65535, Math.max(1, safeInt($('proxy-port').value, 1080)));
     c.proxy.custom_rule = $('proxy-custom').value.trim();
     c.proxy.bypass_list = $('proxy-bypass').value.trim();
     c.proxy.resolve_dns_via_proxy = $('proxy-dns').checked;
@@ -286,10 +297,12 @@
     const a = state.startupConfig;
     const b = state.config;
     if (!a || !b) return false;
+    const proxyRelevant = !!(a.proxy && a.proxy.enabled) || !!(b.proxy && b.proxy.enabled);
+    const proxyChanged = proxyRelevant && JSON.stringify(a.proxy) !== JSON.stringify(b.proxy);
     return a.ram_preset !== b.ram_preset
       || a.disable_gpu !== b.disable_gpu
       || (a.custom_flags || '').trim() !== (b.custom_flags || '').trim()
-      || JSON.stringify(a.proxy) !== JSON.stringify(b.proxy);
+      || proxyChanged;
   }
 
   function updateRestartHint() {
@@ -317,6 +330,7 @@
       show_overlay_badge: state.config.show_overlay_badge,
       show_red_button: state.config.show_red_button,
       custom_css: state.config.custom_css,
+      features: state.config.features,
     });
   }
 
@@ -437,8 +451,7 @@
   });
 
   ['trim-on-blur', 'eco-qos', 'disable-gpu', 'auto-game-mode', 'minimize-to-tray', 'start-minimized',
-   'autostart', 'proxy-enabled', 'proxy-type', 'proxy-dns',
-   'feat-read-all', 'feat-pin-dms', 'feat-rel-notifier', 'feat-profile-actions'].forEach((id) => {
+   'autostart', 'proxy-enabled', 'proxy-type', 'proxy-dns'].forEach((id) => {
     $(id).addEventListener('change', () => {
       if (!state.config) return;
       readFormToConfig();
@@ -452,7 +465,6 @@
     const onEdit = () => {
       if (!state.config) return;
       readFormToConfig();
-      syncSelections();
       updateRestartHint();
     };
     el.addEventListener('change', onEdit);
@@ -463,6 +475,7 @@
   const onAutoTrimChange = () => {
     if (!state.config) return;
     readFormToConfig();
+    autoTrimEl.value = String(state.config.auto_trim_interval_sec);
     send({ cmd: 'set_auto_trim', seconds: state.config.auto_trim_interval_sec });
     setStatus(
       state.config.auto_trim_interval_sec > 0
@@ -472,7 +485,6 @@
     );
   };
   autoTrimEl.addEventListener('change', onAutoTrimChange);
-  autoTrimEl.addEventListener('input', onAutoTrimChange);
 
   $('show-ram-title').addEventListener('change', (e) => {
     if (!state.config) return;
@@ -481,7 +493,8 @@
     updateRestartHint();
   });
 
-  ['hide-nitro', 'reduce-motion', 'aggressive-dom', 'show-overlay-badge', 'show-red-button'].forEach((id) => {
+  ['hide-nitro', 'reduce-motion', 'aggressive-dom', 'show-overlay-badge', 'show-red-button',
+   'feat-read-all', 'feat-pin-dms', 'feat-rel-notifier', 'feat-profile-actions'].forEach((id) => {
     $(id).addEventListener('change', () => {
       if (!state.config) return;
       triggerLiveCss();
@@ -492,12 +505,22 @@
   $('btn-open-particles').addEventListener('click', () => send({ cmd: 'open_particles_dir' }));
   $('btn-reload-particles').addEventListener('click', () => send({ cmd: 'reload_particles' }));
   $('btn-test-red').addEventListener('click', () => send({ cmd: 'test_red_button' }));
+  let proxyTestResetTimer = null;
   $('btn-test-proxy').addEventListener('click', () => {
     if (!state.config) return;
+    const btn = $('btn-test-proxy');
+    if (btn.disabled) return;
     readFormToConfig();
+    btn.disabled = true;
     const resEl = $('proxy-test-result');
     resEl.textContent = 'Проверяю подключение к прокси...';
     resEl.style.color = '#fbbf24';
+    if (proxyTestResetTimer) clearTimeout(proxyTestResetTimer);
+    proxyTestResetTimer = setTimeout(() => {
+      const b = $('btn-test-proxy');
+      if (b) b.disabled = false;
+      proxyTestResetTimer = null;
+    }, 6000);
     send({ cmd: 'test_proxy', proxy: state.config.proxy });
   });
 
@@ -511,11 +534,15 @@
   $('btn-open-themes').addEventListener('click', () => send({ cmd: 'open_themes_dir' }));
   $('btn-open-data').addEventListener('click', () => send({ cmd: 'open_data_dir' }));
   $('btn-clear-cache').addEventListener('click', () => {
+    const btn = $('btn-clear-cache');
+    if (btn.disabled) return;
+    btn.disabled = true;
     setStatus('Очистка кэша и перезапуск...', 'warn');
     send({ cmd: 'clear_cache', full_reset: false });
   });
   $('btn-reset-profile').addEventListener('click', () => {
     const btn = $('btn-reset-profile');
+    if (btn.disabled) return;
     if (!state.resetConfirm) {
       state.resetConfirm = true;
       btn.textContent = 'Точно сбросить? (Выход из аккаунта)';
@@ -526,6 +553,7 @@
       }, 5000);
       return;
     }
+    btn.disabled = true;
     send({ cmd: 'clear_cache', full_reset: true });
   });
 
@@ -534,6 +562,9 @@
     send({ cmd: 'save', config: state.config, restart: false });
   });
   $('btn-save-restart').addEventListener('click', () => {
+    const btn = $('btn-save-restart');
+    if (btn.disabled) return;
+    btn.disabled = true;
     readFormToConfig();
     send({ cmd: 'save', config: state.config, restart: true });
   });
@@ -560,10 +591,18 @@
       renderParticlesInfo(msg.particles_dir, msg.particle_files);
       setStatus(`Текстурки обновлены (${(msg.particle_files || []).length} шт.)`, 'ok');
     } else if (msg.type === 'proxy_test') {
+      if (proxyTestResetTimer) {
+        clearTimeout(proxyTestResetTimer);
+        proxyTestResetTimer = null;
+      }
+      const btn = $('btn-test-proxy');
+      if (btn) btn.disabled = false;
       const resEl = $('proxy-test-result');
       resEl.textContent = msg.message || '';
       resEl.style.color = msg.ok ? '#22c55e' : '#fca5a5';
     } else if (msg.type === 'saved') {
+      const srBtn = $('btn-save-restart');
+      if (srBtn) srBtn.disabled = false;
       if (msg.error) {
         setStatus('Ошибка: ' + msg.error, 'warn');
       } else {
@@ -589,6 +628,10 @@
     if (state.resetConfirmTimer) {
       clearTimeout(state.resetConfirmTimer);
       state.resetConfirmTimer = null;
+    }
+    if (proxyTestResetTimer) {
+      clearTimeout(proxyTestResetTimer);
+      proxyTestResetTimer = null;
     }
     state.ramHistory.length = 0;
     state.themes = [];

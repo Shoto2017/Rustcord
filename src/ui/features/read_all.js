@@ -82,13 +82,31 @@
           return;
         }
 
-        // Discord ack-bulk accepts up to 100 read_states per request
+        // Discord ack-bulk accepts up to 100 read_states per request; pace chunks to avoid 429 rate limits
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         for (let i = 0; i < readStates.length; i += 100) {
           const chunk = readStates.slice(i, i + 100);
-          await RestAPI.post({
-            url: '/read-states/ack-bulk',
-            body: { read_states: chunk },
-          });
+          try {
+            await RestAPI.post({
+              url: '/read-states/ack-bulk',
+              body: { read_states: chunk },
+            });
+          } catch (e) {
+            const status = e && (e.status || e.httpStatus);
+            const retryAfter = e && e.body && Number(e.body.retry_after);
+            if (status === 429 && Number.isFinite(retryAfter) && retryAfter > 0 && retryAfter < 15) {
+              await sleep(Math.ceil(retryAfter * 1000) + 100);
+              await RestAPI.post({
+                url: '/read-states/ack-bulk',
+                body: { read_states: chunk },
+              });
+            } else {
+              throw e;
+            }
+          }
+          if (i + 100 < readStates.length) {
+            await sleep(350);
+          }
         }
 
         core.toast(`✓ Прочитано каналов: ${readStates.length}`);
@@ -151,6 +169,8 @@
       scroller.appendChild(wrap);
     }
   }
+
+  window.__rcSyncReadAll = ensureGuildReadAllButton;
 
   setInterval(ensureGuildReadAllButton, 3000);
   if (document.readyState !== 'loading') ensureGuildReadAllButton();

@@ -47,15 +47,57 @@ fn dir_size(path: &Path) -> u64 {
 
 pub fn get_cache_stats(webview_dir: &Path) -> CacheStats {
     let mut cache_bytes = 0u64;
-    for sub in CACHE_SUBPATHS {
-        cache_bytes = cache_bytes.saturating_add(dir_size(&webview_dir.join(sub)));
+    let mut total_bytes = 0u64;
+
+    if webview_dir.exists() {
+        let cache_roots: Vec<PathBuf> = CACHE_SUBPATHS
+            .iter()
+            .map(|sub| webview_dir.join(sub))
+            .collect();
+        let mut stack: Vec<(PathBuf, bool)> = vec![(webview_dir.to_path_buf(), false)];
+        while let Some((current, in_cache)) = stack.pop() {
+            let is_cache_dir = in_cache || cache_roots.iter().any(|r| r == &current);
+            if let Ok(entries) = fs::read_dir(&current) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_dir() {
+                            stack.push((p, is_cache_dir));
+                        } else {
+                            let len = meta.len();
+                            total_bytes = total_bytes.saturating_add(len);
+                            if is_cache_dir {
+                                cache_bytes = cache_bytes.saturating_add(len);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    let total_bytes = dir_size(webview_dir);
+
     CacheStats {
         cache_bytes,
         total_bytes,
         data_dir: webview_dir.display().to_string(),
     }
+}
+
+fn remove_best_effort(path: &Path) {
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    remove_best_effort(&p);
+                    let _ = fs::remove_dir(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir(path);
 }
 
 fn remove_dir_with_retries(path: &Path) {
@@ -69,6 +111,10 @@ fn remove_dir_with_retries(path: &Path) {
         if attempt < 5 {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
+    }
+    // Final best-effort sweep so one locked file doesn't preserve hundreds of MB of unlocked cache files
+    if path.exists() {
+        remove_best_effort(path);
     }
 }
 
