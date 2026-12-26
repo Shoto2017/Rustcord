@@ -350,27 +350,27 @@ html, body {{
   border-bottom: none !important;
 }}
 
-/* Strip opaque Discord wrappers & top bar seam WITHOUT touching user profile panels or popouts */
+/* Strip opaque Discord wrappers & top bar seam ONLY on the base app layer (never settings/modals/popouts) */
 #app-mount,
 [class*="appAsidePanelWrapper_"],
 [class*="notAppAsidePanel_"],
 [class*="app_"],
 [class*="bg_"],
 [class*="layers_"],
-[class*="layer_"]:not([class*="popout"]):not([class*="modal"]),
+[class*="baseLayer_"],
 [class*="base_"],
 [class*="bar_"],
-[class*="content_"]:not([class*="panels_"] *),
-[class*="page_"],
-[class*="chat_"],
-[class*="chatContent_"],
-[class*="messagesWrapper_"],
-[class*="tabBody_"],
-[class*="peopleColumn_"],
-[class*="nowPlayingColumn_"],
-[class*="scroller_"],
-[class*="scrollerContent_"],
-[class*="scrollerInner_"] {{
+[class*="baseLayer_"] [class*="content_"]:not([class*="panels_"] *),
+[class*="baseLayer_"] [class*="page_"],
+[class*="baseLayer_"] [class*="chat_"],
+[class*="baseLayer_"] [class*="chatContent_"],
+[class*="baseLayer_"] [class*="messagesWrapper_"],
+[class*="baseLayer_"] [class*="tabBody_"],
+[class*="baseLayer_"] [class*="peopleColumn_"],
+[class*="baseLayer_"] [class*="nowPlayingColumn_"],
+[class*="baseLayer_"] [class*="scroller_"],
+[class*="baseLayer_"] [class*="scrollerContent_"],
+[class*="baseLayer_"] [class*="scrollerInner_"] {{
   background-color: transparent !important;
   background-image: none !important;
 }}
@@ -378,10 +378,19 @@ html, body {{
 nav[class*="guilds_"] {{
   background: {guilds_grad} !important;
 }}
-div[class*="sidebar_"], div[class*="sidebarList_"], nav[class*="privateChannels_"], aside[class*="membersWrap_"], div[class*="members_"] {{
+[class*="baseLayer_"] div[class*="sidebar_"],
+[class*="baseLayer_"] div[class*="sidebarList_"],
+[class*="baseLayer_"] nav[class*="privateChannels_"],
+[class*="baseLayer_"] aside[class*="membersWrap_"],
+[class*="baseLayer_"] div[class*="members_"] {{
   background: {sidebar_grad} !important;
 }}
-/* Keep the bottom-left user profile bar, profile popouts, modals & menus 100% opaque & native */
+
+/* Keep Discord Settings, overlay layers, user profile bar, profile popouts, modals & menus 100% opaque */
+[class*="layer_"]:not([class*="baseLayer_"]),
+[class*="standardSidebarView_"],
+[class*="sidebarRegion_"],
+[class*="contentRegion_"],
 section[class*="panels_"],
 [class*="userPopout"],
 [class*="userProfile"],
@@ -401,6 +410,25 @@ section[class*="panels_"],
   --bg-overlay-chat: {bp} !important;
   --bg-overlay-1: {bs} !important;
   --bg-overlay-2: {bs} !important;
+}}
+[class*="layer_"]:not([class*="baseLayer_"]),
+[class*="standardSidebarView_"],
+[class*="contentRegion_"],
+[class*="contentRegionScroller_"] {{
+  background-color: {bp} !important;
+}}
+[class*="sidebarRegion_"],
+[class*="sidebarRegionScroller_"] {{
+  background-color: {bs} !important;
+}}
+[role="dialog"] [class*="root_"],
+[role="dialog"][class*="root_"],
+[role="dialog"] [class*="content_"],
+[role="dialog"] [class*="scroller_"] {{
+  background-color: {bp} !important;
+}}
+[role="dialog"] [class*="sidebar_"] {{
+  background: {bs} !important;
 }}
 section[class*="panels_"] {{
   background-color: {bs};
