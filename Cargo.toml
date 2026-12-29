@@ -1,8 +1,8 @@
 [package]
 name = "rustcord"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-description = "Ultra-lightweight Rust launcher for Discord using WebView2 with RAM optimization, proxy, themes, and system tray"
+description = "Lightweight Rust + WebView2 Discord client for Windows with Game Mode & EcoQoS RAM optimization, SOCKS5/HTTP proxy, 12 gradient themes & custom CSS, PinDMs, RelationshipNotifier, HD profile actions, and system tray"
 
 [dependencies]
 wry = "0.50"

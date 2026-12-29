@@ -1,38 +1,5 @@
 /* === Rustcord Feature Styles === */
 
-/* ReadAllNotifications button in guild list */
-.rc-readall-wrap {
-  display: flex;
-  justify-content: center;
-  padding: 6px 6px 4px;
-  width: 100%;
-  box-sizing: border-box;
-}
-.rc-readall-btn {
-  width: 48px;
-  height: 22px;
-  border-radius: 8px;
-  border: 1px solid rgba(249, 115, 22, 0.45);
-  background: rgba(24, 16, 14, 0.85);
-  color: #fdba74;
-  font: 700 10.5px/1 "Segoe UI", system-ui, sans-serif;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: background 0.14s, color 0.14s, border-color 0.14s;
-  padding: 0;
-}
-.rc-readall-btn:hover {
-  background: #ea580c;
-  border-color: #fb923c;
-  color: #ffffff;
-}
-.rc-readall-wrap.rc-loading .rc-readall-btn {
-  opacity: 0.55;
-  pointer-events: none;
-}
-
 /* PinDMs */
 .rc-pinned-dms {
   padding: 6px 8px 8px;

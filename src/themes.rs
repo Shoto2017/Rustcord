@@ -659,6 +659,9 @@ const CORE_SHELL_CSS: &str = r#"
   width: 100vw !important;
   z-index: 1 !important;
 }
+nav[class*="guilds_"] [class*="scroller_"] {
+  padding-top: 10px !important;
+}
 #rustcord-titlebar {
   position: fixed;
   top: 0;
@@ -1000,9 +1003,6 @@ pub fn build_init_script(
     const f = window.__rustcordFeatures || {{}};
     const relBtn = document.getElementById('rc-tb-rellog');
     if (relBtn) relBtn.style.display = f.relationship_notifier === false ? 'none' : '';
-    const raBtn = document.getElementById('rc-tb-readall');
-    if (raBtn) raBtn.style.display = f.read_all === false ? 'none' : '';
-    if (typeof window.__rcSyncReadAll === 'function') window.__rcSyncReadAll();
     if (typeof window.__rcSyncPinDms === 'function') window.__rcSyncPinDms();
     if (typeof window.__rcSyncRelNotifier === 'function') window.__rcSyncRelNotifier();
     if (typeof window.__rcSyncProfileActions === 'function') window.__rcSyncProfileActions();
@@ -1245,30 +1245,16 @@ pub fn build_init_script(
       if (window.__rustcordFeatures && window.__rustcordFeatures.relationship_notifier === false) {{
         relLogBtn.style.display = 'none';
       }}
-      relLogBtn.addEventListener('mousedown', (e) => {{ e.stopPropagation(); }});
+      relLogBtn.addEventListener('mousedown', (e) => {{
+        tbDragState.pending = false;
+        e.stopPropagation();
+      }});
       relLogBtn.addEventListener('click', (e) => {{
         e.preventDefault();
         e.stopPropagation();
         if (window.__rustcordToggleRelLog) window.__rustcordToggleRelLog();
       }});
       controls.appendChild(relLogBtn);
-
-      const readAllBtn = document.createElement('button');
-      readAllBtn.type = 'button';
-      readAllBtn.id = 'rc-tb-readall';
-      readAllBtn.className = 'rc-tb-btn';
-      readAllBtn.title = 'Прочитать все уведомления (ReadAllNotifications)';
-      readAllBtn.textContent = '✓';
-      if (window.__rustcordFeatures && window.__rustcordFeatures.read_all === false) {{
-        readAllBtn.style.display = 'none';
-      }}
-      readAllBtn.addEventListener('mousedown', (e) => {{ e.stopPropagation(); }});
-      readAllBtn.addEventListener('click', (e) => {{
-        e.preventDefault();
-        e.stopPropagation();
-        if (window.__rustcordReadAll) window.__rustcordReadAll();
-      }});
-      controls.appendChild(readAllBtn);
 
       controls.appendChild(makeBtn('⚙', 'Настройки Rustcord (F10)', '', 'open_settings'));
       controls.appendChild(makeBtn('⚡', 'Очистить ОЗУ', '', 'turbo_trim'));

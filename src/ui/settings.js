@@ -287,7 +287,6 @@
     c.custom_flags = $('custom-flags').value.trim();
 
     if (!c.features) c.features = {};
-    c.features.read_all = $('feat-read-all').checked;
     c.features.pin_dms = $('feat-pin-dms').checked;
     c.features.relationship_notifier = $('feat-rel-notifier').checked;
     c.features.profile_actions = $('feat-profile-actions').checked;
@@ -396,7 +395,6 @@
     $('custom-flags').value = state.config.custom_flags || '';
 
     const f = state.config.features || {};
-    $('feat-read-all').checked = f.read_all !== false;
     $('feat-pin-dms').checked = f.pin_dms !== false;
     $('feat-rel-notifier').checked = f.relationship_notifier !== false;
     $('feat-profile-actions').checked = f.profile_actions !== false;
@@ -494,7 +492,7 @@
   });
 
   ['hide-nitro', 'reduce-motion', 'aggressive-dom', 'show-overlay-badge', 'show-red-button',
-   'feat-read-all', 'feat-pin-dms', 'feat-rel-notifier', 'feat-profile-actions'].forEach((id) => {
+   'feat-pin-dms', 'feat-rel-notifier', 'feat-profile-actions'].forEach((id) => {
     $(id).addEventListener('change', () => {
       if (!state.config) return;
       triggerLiveCss();

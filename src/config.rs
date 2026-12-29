@@ -346,7 +346,6 @@ pub struct PinnedDm {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeatureFlags {
-    pub read_all: bool,
     pub pin_dms: bool,
     pub relationship_notifier: bool,
     pub profile_actions: bool,
@@ -355,7 +354,6 @@ pub struct FeatureFlags {
 impl Default for FeatureFlags {
     fn default() -> Self {
         Self {
-            read_all: true,
             pin_dms: true,
             relationship_notifier: true,
             profile_actions: true,
